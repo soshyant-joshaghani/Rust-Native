@@ -76,7 +76,9 @@ def find_garbage() -> list[Path]:
             file=sys.stderr,
         )
         return []
-    return sorted(set(paths))
+    found = set(paths)
+    # Git lists a folder and, inside an ignored folder with its own .gitignore, its files too: keep the outermost.
+    return sorted(p for p in found if not any(parent in found for parent in p.parents))
 
 
 def _size(path: Path) -> int:
@@ -105,7 +107,18 @@ def _make_writable_and_retry(func, path, _exc):
     func(path)
 
 
+def _long(path: Path) -> Path:
+    """Windows: the extended-length prefix lifts the 260-character limit (Gradle's build folders go deeper)."""
+    prefix = "\\\\?\\"
+    if os.name == "nt" and not str(path).startswith(prefix):
+        return Path(prefix + str(path.resolve()))
+    return path
+
+
 def _remove(path: Path) -> None:
+    path = _long(path)
+    if not os.path.lexists(path):
+        return  # already gone (e.g. it sat inside a folder removed just before)
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path, onerror=_make_writable_and_retry)
     else:
