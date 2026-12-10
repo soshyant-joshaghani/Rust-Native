@@ -36,7 +36,7 @@ fn not_allowed() -> ApiError {
 }
 
 fn title_empty() -> ApiError {
-    ApiError::validation("Title cannot be empty")
+    ApiError::validation("Title cannot be empty").with_field("title")
 }
 
 #[derive(Clone)]
@@ -57,8 +57,9 @@ impl NoteService {
         self.cache.set(key, &json, ttl).await;
     }
 
+    /// One key, deleted by name. A prefix delete would scan the whole of Redis on every write.
     async fn invalidate_lists(&self, owner: Uuid) {
-        self.cache.delete_prefix(&list_key(owner)).await;
+        self.cache.delete(&list_key(owner)).await;
     }
 
     /// Load from Postgres (never the cache) and check ownership: 404 then 403.

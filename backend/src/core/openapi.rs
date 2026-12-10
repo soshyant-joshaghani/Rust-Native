@@ -1,5 +1,6 @@
 //! The OpenAPI document, generated from the routes (see `core::api`: never written by hand),
-//! plus Swagger UI (`/docs`) and Scalar (`/sdoc`) over it.
+//! plus Swagger UI (`/docs`) and Scalar (`/sdoc`) over it. All three exist only when
+//! `ENVIRONMENT=local` or `EXPOSE_API_DOCS=true`.
 
 use std::sync::Arc;
 
@@ -8,22 +9,26 @@ use aide::openapi::{Info, OAuth2Flow, OAuth2Flows, OpenApi, SecurityScheme, Serv
 use axum::response::Html;
 use axum::routing::get;
 use axum::{Json, Router};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::core::api::BEARER;
 use crate::core::config::Settings;
 use crate::core::state::AppState;
 
+/// Paths whose success body is not the envelope (`core::response::Raw`).
+pub const BARE_PATHS: [&str; 1] = ["/base/login/access-token"];
+
 /// Turns the documented API routes into a plain router, and the document they describe.
 /// Paths in the document are relative to the API prefix (the `servers` entry).
-pub fn finish(api: ApiRouter<AppState>, settings: &Settings) -> (Router<AppState>, Arc<OpenApi>) {
+pub fn finish(api: ApiRouter<AppState>, settings: &Settings) -> (Router<AppState>, Arc<Value>) {
     let mut doc = OpenApi {
         info: Info {
             title: settings.project_name.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
             description: Some(
-                "Generated from the routes (never written by hand). Errors are always \
-                 `{\"detail\": \"...\"}`."
+                "Generated from the routes (never written by hand). Every JSON answer is \
+                 `{code, data, meta}`: branch on `code`, read `data` on success and \
+                 `meta.message` on failure."
                     .into(),
             ),
             ..Info::default()
@@ -59,7 +64,45 @@ pub fn finish(api: ApiRouter<AppState>, settings: &Settings) -> (Router<AppState
             .map(|(path, item)| (path.replace("{*", "{"), item))
             .collect();
     }
+    let mut doc = serde_json::to_value(&doc).expect("the OpenAPI document is plain JSON");
+    wrap_success_schemas(&mut doc);
     (router, Arc::new(doc))
+}
+
+/// Handlers document their DTOs; the wire carries each inside the envelope. Saying so here, once,
+/// keeps generated clients right without every handler declaring a wrapper type.
+fn wrap_success_schemas(doc: &mut Value) {
+    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let operations = paths
+        .iter_mut()
+        .filter(|(path, _)| !BARE_PATHS.contains(&path.as_str()))
+        .filter_map(|(_, item)| item.as_object_mut())
+        .flat_map(|item| item.values_mut());
+    for operation in operations {
+        let Some(responses) = operation.get_mut("responses").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (status, response) in responses.iter_mut() {
+            if !status.starts_with('2') {
+                continue;
+            }
+            let Some(schema) = response.pointer_mut("/content/application~1json/schema") else {
+                continue;
+            };
+            let data = schema.take();
+            *schema = json!({
+                "type": "object",
+                "required": ["code", "data", "meta"],
+                "properties": {
+                    "code": { "type": "string", "enum": ["SUCCESS"] },
+                    "data": data,
+                    "meta": { "$ref": "#/components/schemas/ResponseMeta" }
+                }
+            });
+        }
+    }
 }
 
 fn swagger_html(title: &str, spec_url: &str) -> String {
@@ -111,11 +154,14 @@ fn scalar_html(title: &str, spec_url: &str) -> String {
     )
 }
 
-/// `/docs`, `/sdoc` and `<api prefix>/openapi.json`.
-pub fn router<S>(settings: &Settings, doc: Arc<OpenApi>) -> Router<S>
+/// `/docs`, `/sdoc` and `<api prefix>/openapi.json`, or nothing when they are switched off.
+pub fn router<S>(settings: &Settings, doc: Arc<Value>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
+    if !settings.api_docs_enabled() {
+        return Router::new();
+    }
     let spec_url = format!("{}/openapi.json", settings.api_v1_str);
     let swagger = swagger_html(&settings.project_name, &spec_url);
     let scalar = scalar_html(&settings.project_name, &spec_url);

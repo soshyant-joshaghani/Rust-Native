@@ -1,5 +1,6 @@
 //! Bearer authentication helpers shared by every protected route.
 
+pub mod codes;
 pub mod router;
 
 use axum::http::{header, HeaderMap};
@@ -55,7 +56,7 @@ pub async fn current_user(state: &AppState, headers: &HeaderMap) -> ApiResult<Us
         None => return Err(ApiError::invalid_credentials()),
     };
     if !user.is_active {
-        return Err(ApiError::bad_request("Inactive user"));
+        return Err(ApiError::bad_request("Inactive user").with_code(codes::INACTIVE_USER));
     }
     Ok(user)
 }

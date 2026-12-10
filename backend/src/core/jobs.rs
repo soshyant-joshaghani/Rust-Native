@@ -1,14 +1,20 @@
-//! Redis list job protocol shared by the API (enqueue) and the worker (BRPOP).
+//! The job queue, as Redis lists, shared by the API (enqueue) and the worker.
 //!
-//! Queue: list `foxg:jobs`. Payload: `{"id","task","args","enqueued_at"}` and, on
-//! retries, `"attempt": n`.
+//! A job waits in `foxg:jobs`. Claiming it moves it to `foxg:jobs:working` in the same step
+//! (`BLMOVE`), and it leaves that list only once it is done, re-queued for another try, or written
+//! to `foxg:jobs:dead`. A worker that dies mid-job loses nothing: the next one puts it back. So a
+//! job can run twice, and every task has to be safe to repeat.
+//!
+//! Payload: `{"id","task","args","enqueued_at"}` and, on retries, `"attempt"`, `"not_before"`,
+//! `"last_error"`.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use redis::aio::MultiplexedConnection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,8 +22,15 @@ use uuid::Uuid;
 use crate::core::cache::RedisPool;
 
 pub const QUEUE_KEY: &str = "foxg:jobs";
-/// A failed task is re-pushed at most this many times.
+pub const WORKING_KEY: &str = "foxg:jobs:working";
+pub const DEAD_KEY: &str = "foxg:jobs:dead";
+/// A failed task is tried again at most this many times.
 pub const MAX_RETRIES: u32 = 3;
+/// The newest dead jobs that are kept, so the list cannot grow for ever.
+const DEAD_KEEP: u32 = 200;
+const CLAIM_TIMEOUT_SECS: u32 = 5;
+/// Pause after claiming a job that is not due, so a queue of waiting retries does not spin.
+const NOT_DUE_PAUSE: Duration = Duration::from_millis(500);
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -30,8 +43,14 @@ pub struct Job {
     #[serde(default)]
     pub args: serde_json::Value,
     pub enqueued_at: String,
+    /// How many times it has failed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attempt: u32,
+    /// Set on a retry: do not run before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 impl Job {
@@ -42,8 +61,14 @@ impl Job {
             args,
             enqueued_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
             attempt: 0,
+            not_before: None,
+            last_error: None,
         }
     }
+}
+
+fn encode(job: &Job) -> String {
+    serde_json::to_string(job).expect("a job is plain JSON")
 }
 
 #[async_trait]
@@ -66,11 +91,10 @@ impl RedisJobQueue {
 impl JobQueue for RedisJobQueue {
     async fn enqueue(&self, task: &str, args: serde_json::Value) -> Result<String, String> {
         let job = Job::new(task, args);
-        let payload = serde_json::to_string(&job).map_err(|e| e.to_string())?;
         let mut conn = self.pool.connection().await?;
         let result: redis::RedisResult<()> = redis::cmd("LPUSH")
             .arg(QUEUE_KEY)
-            .arg(payload)
+            .arg(encode(&job))
             .query_async(&mut conn)
             .await;
         match result {
@@ -142,112 +166,183 @@ pub async fn run_task(job: &Job) -> Result<(), TaskError> {
     }
 }
 
-async fn brpop(conn: &mut MultiplexedConnection) -> redis::RedisResult<Option<String>> {
-    let popped: Option<(String, String)> = redis::cmd("BRPOP")
-        .arg(QUEUE_KEY)
-        .arg(5)
-        .query_async(conn)
-        .await?;
-    Ok(popped.map(|(_, payload)| payload))
+/// What happens to a claimed job.
+#[derive(Debug)]
+pub enum Outcome {
+    Done,
+    /// Claimed before its retry time: back on the queue as it was.
+    NotDue,
+    /// Failed with tries left: this goes back on the queue.
+    Retry(Job),
+    /// Never going to work: this payload goes on the dead list.
+    Dead(String),
 }
 
-async fn repush(conn: &mut MultiplexedConnection, job: &Job) -> redis::RedisResult<()> {
-    let payload = serde_json::to_string(job).unwrap_or_default();
-    let result: redis::RedisResult<()> = redis::cmd("LPUSH")
-        .arg(QUEUE_KEY)
-        .arg(payload)
-        .query_async(conn)
-        .await;
-    result
-}
-
-async fn handle_payload(conn: &mut MultiplexedConnection, raw: &str) {
-    let mut job: Job = match serde_json::from_str(raw) {
+/// Runs a claimed payload and says what to do with it.
+pub async fn process(payload: &str) -> Outcome {
+    let job: Job = match serde_json::from_str(payload) {
         Ok(job) => job,
         Err(err) => {
-            tracing::warn!("dropping malformed job payload: {}", err);
-            return;
+            tracing::error!("unreadable job ({}); moved to {}", err, DEAD_KEY);
+            return Outcome::Dead(payload.to_string());
         }
     };
-    match run_task(&job).await {
-        Ok(()) => tracing::info!("job {} ({}) done", job.id, job.task),
-        Err(TaskError::Unknown(name)) => {
-            tracing::warn!("job {}: unknown task '{}', dropped", job.id, name);
+    if job.not_before.is_some_and(|due| due > Utc::now()) {
+        return Outcome::NotDue;
+    }
+    // On a task of its own, so a panic fails the job instead of taking the worker down with it.
+    let running = job.clone();
+    let result = tokio::spawn(async move { run_task(&running).await })
+        .await
+        .unwrap_or_else(|err| Err(TaskError::Failed(format!("task panicked: {err}"))));
+    match result {
+        Ok(()) => {
+            tracing::info!("job {} ({}) done", job.id, job.task);
+            Outcome::Done
         }
-        Err(TaskError::Failed(reason)) => {
-            if job.attempt < MAX_RETRIES {
-                job.attempt += 1;
-                tracing::warn!(
-                    "job {} ({}) failed: {}; retry {}/{}",
-                    job.id,
-                    job.task,
-                    reason,
-                    job.attempt,
-                    MAX_RETRIES
-                );
-                if let Err(err) = repush(conn, &job).await {
-                    tracing::error!("could not re-push job {}: {}", job.id, err);
-                }
-            } else {
-                tracing::error!("job {} ({}) failed permanently: {}", job.id, job.task, reason);
-            }
+        Err(TaskError::Unknown(name)) => {
+            tracing::error!("job {}: unknown task '{}'; moved to {}", job.id, name, DEAD_KEY);
+            Outcome::Dead(payload.to_string())
+        }
+        Err(TaskError::Failed(reason)) => after_failure(job, &reason),
+    }
+}
+
+/// A failed job gets [`MAX_RETRIES`] more tries, 5 s, 25 s and 125 s apart, so that a short outage
+/// does not use them all up at once.
+pub fn after_failure(mut job: Job, reason: &str) -> Outcome {
+    job.attempt += 1;
+    job.last_error = Some(reason.chars().take(500).collect());
+    if job.attempt > MAX_RETRIES {
+        tracing::error!(
+            "job {} ({}) failed {} times; moved to {}: {}",
+            job.id,
+            job.task,
+            job.attempt,
+            DEAD_KEY,
+            reason
+        );
+        job.not_before = None;
+        return Outcome::Dead(encode(&job));
+    }
+    let wait = 5_i64.pow(job.attempt);
+    tracing::warn!(
+        "job {} ({}) failed: {}; retry {}/{} in {}s",
+        job.id,
+        job.task,
+        reason,
+        job.attempt,
+        MAX_RETRIES,
+        wait
+    );
+    job.not_before = Some(Utc::now() + TimeDelta::seconds(wait));
+    Outcome::Retry(job)
+}
+
+/// Takes the oldest waiting job and records the claim in the same command.
+async fn claim(conn: &mut MultiplexedConnection) -> redis::RedisResult<Option<String>> {
+    redis::cmd("BLMOVE")
+        .arg(QUEUE_KEY)
+        .arg(WORKING_KEY)
+        .arg("RIGHT")
+        .arg("LEFT")
+        .arg(CLAIM_TIMEOUT_SECS)
+        .query_async(conn)
+        .await
+}
+
+/// Accounts for a claimed job in one transaction, so a crash cannot lose it halfway.
+async fn settle(
+    conn: &mut MultiplexedConnection,
+    claimed: &str,
+    outcome: &Outcome,
+) -> redis::RedisResult<()> {
+    let mut pipe = redis::pipe();
+    pipe.atomic();
+    match outcome {
+        Outcome::Done => {}
+        Outcome::NotDue => {
+            pipe.cmd("LPUSH").arg(QUEUE_KEY).arg(claimed).ignore();
+        }
+        Outcome::Retry(next) => {
+            pipe.cmd("LPUSH").arg(QUEUE_KEY).arg(encode(next)).ignore();
+        }
+        Outcome::Dead(payload) => {
+            pipe.cmd("LPUSH").arg(DEAD_KEY).arg(payload).ignore();
+            pipe.cmd("LTRIM").arg(DEAD_KEY).arg(0).arg(DEAD_KEEP - 1).ignore();
+        }
+    }
+    pipe.cmd("LREM").arg(WORKING_KEY).arg(1).arg(claimed).ignore();
+    pipe.query_async(conn).await
+}
+
+/// Whatever is still in the working list belongs to a worker that is gone.
+async fn reclaim(conn: &mut MultiplexedConnection) -> redis::RedisResult<()> {
+    let mut moved = 0;
+    loop {
+        let back: Option<String> = redis::cmd("LMOVE")
+            .arg(WORKING_KEY)
+            .arg(QUEUE_KEY)
+            .arg("RIGHT")
+            .arg("LEFT")
+            .query_async(conn)
+            .await?;
+        if back.is_none() {
+            break;
+        }
+        moved += 1;
+    }
+    if moved > 0 {
+        tracing::warn!("re-queued {} job(s) a previous worker did not finish", moved);
+    }
+    Ok(())
+}
+
+/// Connects, then claims and runs jobs until told to stop (`Ok`) or Redis fails (`Err`).
+/// Only the waiting is interrupted: a job that has started is finished first.
+async fn serve(
+    client: &redis::Client,
+    shutdown: &mut (impl Future<Output = ()> + Unpin),
+    reclaimed: &mut bool,
+) -> redis::RedisResult<()> {
+    let mut conn = tokio::select! {
+        _ = &mut *shutdown => return Ok(()),
+        conn = client.get_multiplexed_async_connection() => conn?,
+    };
+    // Once per process: after a reconnect, the working list can hold only what other workers run.
+    if !*reclaimed {
+        reclaim(&mut conn).await?;
+        *reclaimed = true;
+    }
+    loop {
+        let claimed = tokio::select! {
+            biased;
+            _ = &mut *shutdown => return Ok(()),
+            claimed = claim(&mut conn) => claimed?,
+        };
+        let Some(payload) = claimed else { continue };
+        let outcome = process(&payload).await;
+        settle(&mut conn, &payload, &outcome).await?;
+        if matches!(outcome, Outcome::NotDue) {
+            tokio::time::sleep(NOT_DUE_PAUSE).await;
         }
     }
 }
 
-/// Blocking worker loop: `BRPOP foxg:jobs 5`. Returns on Ctrl+C / SIGTERM.
+/// The worker loop. Returns on Ctrl+C / SIGTERM.
 pub async fn run_worker(redis_url: &str) -> anyhow::Result<()> {
     let client = redis::Client::open(redis_url)?;
     let mut shutdown = Box::pin(crate::core::shutdown_signal());
+    let mut reclaimed = false;
     tracing::info!("worker started, waiting for jobs on {}", QUEUE_KEY);
 
-    loop {
-        let connected = tokio::select! {
-            _ = &mut shutdown => {
-                tracing::info!("worker shutting down");
-                return Ok(());
-            }
-            result = client.get_multiplexed_async_connection() => result,
-        };
-        let mut conn = match connected {
-            Ok(conn) => conn,
-            Err(err) => {
-                tracing::warn!("redis unavailable ({}); retrying in 2s", err);
-                tokio::select! {
-                    _ = &mut shutdown => {
-                        tracing::info!("worker shutting down");
-                        return Ok(());
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                }
-                continue;
-            }
-        };
-
-        loop {
-            let popped = tokio::select! {
-                _ = &mut shutdown => {
-                    tracing::info!("worker shutting down");
-                    return Ok(());
-                }
-                result = brpop(&mut conn) => result,
-            };
-            match popped {
-                Ok(Some(raw)) => handle_payload(&mut conn, &raw).await,
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!("redis error ({}); reconnecting", err);
-                    break;
-                }
-            }
-        }
-
+    while let Err(err) = serve(&client, &mut shutdown, &mut reclaimed).await {
+        tracing::warn!("redis unavailable ({}); retrying in 2s", err);
         tokio::select! {
-            _ = &mut shutdown => {
-                tracing::info!("worker shutting down");
-                return Ok(());
-            }
+            _ = &mut shutdown => break,
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
+    tracing::info!("worker shutting down");
+    Ok(())
 }

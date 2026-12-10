@@ -6,12 +6,19 @@ use crate::core::error::{ApiError, ApiResult};
 use crate::core::security;
 use crate::core::state::AppState;
 use crate::modules::apps::sample::repository::NoteRepository;
+use crate::modules::base::auth::codes as auth_codes;
+use crate::modules::base::users::codes;
 use crate::modules::base::users::repository::UserRepository;
 use crate::modules::base::users::schemas::{
     User, UserCreate, UserPublic, UserUpdate, UsersPublic,
 };
 
 const DUPLICATE_EMAIL: &str = "The user with this email already exists in the system.";
+
+/// One answer for an unknown e-mail and a wrong password, so neither can be told from the other.
+fn bad_credentials() -> ApiError {
+    ApiError::bad_request("Incorrect email or password").with_code(auth_codes::BAD_CREDENTIALS)
+}
 
 #[derive(Clone)]
 pub struct UserService {
@@ -57,13 +64,13 @@ impl UserService {
     pub async fn authenticate(&self, email: &str, password: &str) -> ApiResult<User> {
         let user = match self.users.get_by_email(email).await? {
             Some(user) => user,
-            None => return Err(ApiError::bad_request("Incorrect email or password")),
+            None => return Err(bad_credentials()),
         };
         if !self.verify(password, &user.hashed_password).await? {
-            return Err(ApiError::bad_request("Incorrect email or password"));
+            return Err(bad_credentials());
         }
         if !user.is_active {
-            return Err(ApiError::bad_request("Inactive user"));
+            return Err(ApiError::bad_request("Inactive user").with_code(auth_codes::INACTIVE_USER));
         }
         Ok(user)
     }
@@ -80,7 +87,7 @@ impl UserService {
     pub async fn create(&self, input: UserCreate) -> ApiResult<User> {
         input.validate()?;
         if self.users.get_by_email(&input.email).await?.is_some() {
-            return Err(ApiError::bad_request(DUPLICATE_EMAIL));
+            return Err(ApiError::bad_request(DUPLICATE_EMAIL).with_code(codes::EMAIL_TAKEN));
         }
         let hashed = self.hash(&input.password).await?;
         let user = User {
@@ -124,7 +131,8 @@ impl UserService {
         if let Some(email) = &input.email {
             if let Some(existing) = self.users.get_by_email(email).await? {
                 if existing.id != id {
-                    return Err(ApiError::conflict("User with this email already exists"));
+                    return Err(ApiError::conflict("User with this email already exists")
+                        .with_code(codes::EMAIL_TAKEN));
                 }
             }
         }

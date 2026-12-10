@@ -20,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = db::connect_pool(&settings).await?;
     match db::find_migrations_dir(settings.migrations_dir.as_deref()) {
-        Some(dir) => db::run_migrations(&pool, &dir).await?,
+        Some(dir) => db::run_migrations(&pool, &dir, settings.is_local()).await?,
         None => anyhow::bail!("migrations directory not found (set MIGRATIONS_DIR)"),
     }
 

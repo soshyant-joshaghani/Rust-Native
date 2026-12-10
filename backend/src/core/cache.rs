@@ -12,8 +12,6 @@ pub trait Cache: Send + Sync {
     async fn get(&self, key: &str) -> Option<String>;
     async fn set(&self, key: &str, value: &str, ttl_secs: u64);
     async fn delete(&self, key: &str);
-    /// Delete every key that starts with `prefix`.
-    async fn delete_prefix(&self, prefix: &str);
 }
 
 struct PoolInner {
@@ -128,47 +126,6 @@ impl Cache for RedisCache {
             tracing::debug!("cache delete failed: {}", err);
         }
     }
-
-    async fn delete_prefix(&self, prefix: &str) {
-        let mut conn = match self.pool.connection().await {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let pattern = format!("{}*", prefix);
-        let mut cursor: u64 = 0;
-        loop {
-            let scanned: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(200)
-                .query_async(&mut conn)
-                .await;
-            let (next, keys) = match scanned {
-                Ok(pair) => pair,
-                Err(err) => {
-                    tracing::debug!("cache scan failed: {}", err);
-                    return;
-                }
-            };
-            if !keys.is_empty() {
-                let mut del = redis::cmd("DEL");
-                for key in &keys {
-                    del.arg(key);
-                }
-                let deleted: redis::RedisResult<()> = del.query_async(&mut conn).await;
-                if let Err(err) = deleted {
-                    tracing::debug!("cache delete failed: {}", err);
-                    return;
-                }
-            }
-            if next == 0 {
-                break;
-            }
-            cursor = next;
-        }
-    }
 }
 
 /// Cache that stores nothing. Used when Redis cannot be configured at all.
@@ -181,7 +138,6 @@ impl Cache for NoopCache {
     }
     async fn set(&self, _key: &str, _value: &str, _ttl_secs: u64) {}
     async fn delete(&self, _key: &str) {}
-    async fn delete_prefix(&self, _prefix: &str) {}
 }
 
 /// In-memory cache for tests. TTLs are recorded, not enforced.
@@ -233,10 +189,5 @@ impl Cache for InMemoryCache {
     async fn delete(&self, key: &str) {
         let mut guard = self.entries.lock().unwrap();
         guard.remove(key);
-    }
-
-    async fn delete_prefix(&self, prefix: &str) {
-        let mut guard = self.entries.lock().unwrap();
-        guard.retain(|key, _| !key.starts_with(prefix));
     }
 }

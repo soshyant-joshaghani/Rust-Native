@@ -6,18 +6,18 @@
 # Stop:  __ctrl__/remote/stop-prod.sh
 # Reset: __ctrl__/remote/reset-prod.sh  (wipe DB/Redis + app images; keeps ./letsencrypt/)
 #
-# 1. Set DOMAIN below (e.g. example.com) and x-prod-app-config URLs/CORS.
+# 1. Set DOMAIN and ACME_EMAIL in .env. The URLs and CORS below follow DOMAIN.
 # 2. Point DNS A records at the VM public IP (CDN optional — origin is the VM):
 #
 #      Host          Type    Points to
 #      ------------  ------  ---------
-#      @             A       <VM IP>     → https://example.com (frontend)
-#      api           A       <VM IP>     → https://api.example.com (backend)
-#      adminer       A       <VM IP>     → https://adminer.example.com (optional)
-#
-# Adminer login (prod): server `db`, port 5432, credentials from .env — not localhost.
+#      @             A       <VM IP>     → https://<DOMAIN> (frontend)
+#      api           A       <VM IP>     → https://api.<DOMAIN> (backend)
 #
 # 3. docker network create traefik-public   (once per VM)
+#
+# The database is dumped to ./backups every night (service `db-backup`). Adminer is not public:
+# see its comment below.
 #
 # The API applies backend/migrations on start, so there is no separate prestart service.
 
@@ -30,11 +30,13 @@ x-backend-image: &backend-image
   image: rust-native-backend:prod
 
 x-prod-app-config: &prod-app-config
-  DOMAIN: example.com
+  DOMAIN: ${DOMAIN:?set DOMAIN in .env}
   ENVIRONMENT: production
   PROJECT_NAME: rust-native
-  FRONTEND_HOST: https://example.com
-  BACKEND_CORS_ORIGINS: https://example.com,https://api.example.com
+  FRONTEND_HOST: https://${DOMAIN}
+  BACKEND_CORS_ORIGINS: https://${DOMAIN},https://api.${DOMAIN}
+  # /docs, /sdoc and the OpenAPI document are hidden in production unless this is true.
+  EXPOSE_API_DOCS: ${EXPOSE_API_DOCS:-false}
   SECRET_KEY: ${SECRET_KEY?Variable not set}
   FIRST_SUPERUSER: ${FIRST_SUPERUSER?Variable not set}
   FIRST_SUPERUSER_PASSWORD: ${FIRST_SUPERUSER_PASSWORD?Variable not set}
@@ -52,15 +54,18 @@ services:
   redis:
     image: redis:8-alpine
     restart: always
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-256mb}
+    # volatile-lru: when memory runs out only keys with an expiry (the cache) are dropped,
+    # never the job queue.
     command:
       - sh
       - -c
       - |
-        if [ -n "$$REDIS_PASSWORD" ]; then
-          exec redis-server --save 60 1 --loglevel warning --requirepass "$$REDIS_PASSWORD"
-        else
-          exec redis-server --save 60 1 --loglevel warning
-        fi
+        set -- --save 60 1 --loglevel warning --maxmemory "$$REDIS_MAXMEMORY" --maxmemory-policy volatile-lru
+        if [ -n "$$REDIS_PASSWORD" ]; then set -- "$$@" --requirepass "$$REDIS_PASSWORD"; fi
+        exec redis-server "$$@"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -86,36 +91,66 @@ services:
       # postgres:18 VOLUME is /var/lib/postgresql (not .../data); default PGDATA is .../18/docker.
       # Mount the named volume at /var/lib/postgresql or Docker creates an empty anonymous volume.
       - db-data:/var/lib/postgresql
-    env_file:
-      - .env
+    # Only its own three values: the application's secrets stay out of the database container.
     environment:
       PGDATA: /var/lib/postgresql/18/docker
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD?Variable not set}
       POSTGRES_USER: ${POSTGRES_USER?Variable not set}
       POSTGRES_DB: ${POSTGRES_DB?Variable not set}
 
+  # A database console has no place on the public internet. Start it only when you need it:
+  #   docker compose --profile admin up -d adminer
+  # reach it through SSH from your own machine:
+  #   ssh -L 8081:127.0.0.1:8081 <user>@<VM IP>      then http://localhost:8081  (server: db)
+  # and remove it again:
+  #   docker compose --profile admin rm -sf adminer
   adminer:
     image: adminer
-    restart: always
+    profiles: ["admin"]
+    restart: "no"
     depends_on:
       db:
         condition: service_healthy
     environment:
       ADMINER_DESIGN: pepa-linha-dark
-    networks:
-      - traefik-public
-      - default
-    labels:
-      - traefik.enable=true
-      - traefik.docker.network=traefik-public
-      - traefik.constraint-label=traefik-public
-      - traefik.http.services.rust-native-adminer.loadbalancer.server.port=8080
-      - traefik.http.routers.rust-native-adminer-http.rule=Host(`adminer.${DOMAIN:-example.com}`)
-      - traefik.http.routers.rust-native-adminer-http.entrypoints=http
-      - traefik.http.routers.rust-native-adminer-http.middlewares=https-redirect
-      - traefik.http.routers.rust-native-adminer-https.rule=Host(`adminer.${DOMAIN:-example.com}`)
-      - traefik.http.routers.rust-native-adminer-https.entrypoints=https
-      - traefik.http.routers.rust-native-adminer-https.tls.certresolver=le
+    ports:
+      - "127.0.0.1:8081:8080"
+
+  # Nightly custom-format dumps into ./backups, kept for BACKUP_KEEP_DAYS. pg_dump reads a live
+  # database consistently, so nothing stops. Restoring, and copying the dumps off this machine
+  # (a dump that never leaves the VM is not a backup), are in docs/deployment.md.
+  db-backup:
+    image: postgres:18
+    restart: always
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER?Variable not set}
+      PGPASSWORD: ${POSTGRES_PASSWORD?Variable not set}
+      PGDATABASE: ${POSTGRES_DB?Variable not set}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_EVERY_SECONDS: ${BACKUP_EVERY_SECONDS:-86400}
+    volumes:
+      - ./backups:/backups
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        while true; do
+          out="/backups/$${PGDATABASE}-$$(date -u +%Y%m%dT%H%M%SZ).dump"
+          if pg_dump --format=custom --compress=9 --file="$$out.part"; then
+            mv "$$out.part" "$$out"
+            echo "backup written: $$out ($$(wc -c < "$$out") bytes)"
+            find /backups -name '*.dump' -type f -mtime "+$${BACKUP_KEEP_DAYS}" -delete
+          else
+            rm -f "$$out.part"
+            echo "backup FAILED at $$(date -u +%FT%TZ)" >&2
+          fi
+          sleep "$${BACKUP_EVERY_SECONDS}"
+        done
 
   backend:
     <<: *backend-image
@@ -137,12 +172,13 @@ services:
       - traefik.docker.network=traefik-public
       - traefik.constraint-label=traefik-public
       - traefik.http.services.rust-native-backend.loadbalancer.server.port=8000
-      - traefik.http.routers.rust-native-backend-http.rule=Host(`api.${DOMAIN:-example.com}`)
+      - traefik.http.routers.rust-native-backend-http.rule=Host(`api.${DOMAIN}`)
       - traefik.http.routers.rust-native-backend-http.entrypoints=http
       - traefik.http.routers.rust-native-backend-http.middlewares=https-redirect
-      - traefik.http.routers.rust-native-backend-https.rule=Host(`api.${DOMAIN:-example.com}`)
+      - traefik.http.routers.rust-native-backend-https.rule=Host(`api.${DOMAIN}`)
       - traefik.http.routers.rust-native-backend-https.entrypoints=https
       - traefik.http.routers.rust-native-backend-https.tls.certresolver=le
+      - traefik.http.routers.rust-native-backend-https.middlewares=security-headers
     environment:
       <<: *prod-app-config
 
@@ -166,7 +202,7 @@ services:
     build:
       context: frontend/web
       args:
-        PUBLIC_API_BASE_URL: https://api.${DOMAIN:-example.com}/api/v1
+        PUBLIC_API_BASE_URL: https://api.${DOMAIN}/api/v1
     environment:
       PUBLIC_API_BASE_URL: https://api.${DOMAIN:-example.com}/api/v1
       NODE_ENV: production
@@ -180,12 +216,13 @@ services:
       - traefik.docker.network=traefik-public
       - traefik.constraint-label=traefik-public
       - traefik.http.services.rust-native-frontend.loadbalancer.server.port=5000
-      - traefik.http.routers.rust-native-frontend-http.rule=Host(`${DOMAIN:-example.com}`)
+      - traefik.http.routers.rust-native-frontend-http.rule=Host(`${DOMAIN}`)
       - traefik.http.routers.rust-native-frontend-http.entrypoints=http
       - traefik.http.routers.rust-native-frontend-http.middlewares=https-redirect
-      - traefik.http.routers.rust-native-frontend-https.rule=Host(`${DOMAIN:-example.com}`)
+      - traefik.http.routers.rust-native-frontend-https.rule=Host(`${DOMAIN}`)
       - traefik.http.routers.rust-native-frontend-https.entrypoints=https
       - traefik.http.routers.rust-native-frontend-https.tls.certresolver=le
+      - traefik.http.routers.rust-native-frontend-https.middlewares=security-headers
 
 volumes:
   db-data:

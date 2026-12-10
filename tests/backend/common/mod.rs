@@ -25,13 +25,21 @@ pub const PASSWORD: &str = "password123";
 pub struct Reply {
     pub status: StatusCode,
     pub headers: HeaderMap,
+    /// What the route answered: `data` of a successful envelope, otherwise the whole body.
     pub body: Value,
+    /// The parsed body, envelope included.
+    pub json: Value,
     pub text: String,
 }
 
 impl Reply {
+    /// The message of a failure.
     pub fn detail(&self) -> String {
-        self.body["detail"].as_str().unwrap_or("").to_string()
+        self.json["meta"]["message"].as_str().unwrap_or("").to_string()
+    }
+
+    pub fn code(&self) -> String {
+        self.json["code"].as_str().unwrap_or("").to_string()
     }
 }
 
@@ -129,11 +137,16 @@ impl TestApp {
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&bytes).to_string();
-        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        let json = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        let body = match json.get("data") {
+            Some(data) if json["code"] == "SUCCESS" && json.get("meta").is_some() => data.clone(),
+            _ => json.clone(),
+        };
         Reply {
             status,
             headers,
             body,
+            json,
             text,
         }
     }

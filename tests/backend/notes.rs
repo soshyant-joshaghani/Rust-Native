@@ -82,11 +82,11 @@ async fn create_note_validation_errors_are_422_strings() {
 
     let empty = app.post(NOTES, Some(&token), json!({"title": ""})).await;
     assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(empty.body["detail"].is_string());
+    assert!(!empty.detail().is_empty());
 
     let missing = app.post(NOTES, Some(&token), json!({"content": "x"})).await;
     assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(missing.body["detail"].is_string());
+    assert!(!missing.detail().is_empty());
 
     let long_title = "t".repeat(256);
     let too_long = app.post(NOTES, Some(&token), json!({"title": long_title})).await;

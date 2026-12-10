@@ -12,7 +12,7 @@ async fn health_check_returns_true() {
     let app = TestApp::new();
     let reply = app.get("/api/v1/utils/health-check", None).await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.text.trim(), "true");
+    assert_eq!(reply.body, true);
 }
 
 #[tokio::test]
@@ -89,17 +89,32 @@ fn production_refuses_placeholder_secrets() {
     let settings = Settings::from_map(&map).unwrap();
     assert!(settings.validate().is_err());
 
-    map.insert("SECRET_KEY".to_string(), "a-real-secret".to_string());
-    let settings = Settings::from_map(&map).unwrap();
-    assert!(settings.validate().is_err(), "superuser password is still changethis");
-
     map.insert("FIRST_SUPERUSER_PASSWORD".to_string(), "strong-password".to_string());
-    let settings = Settings::from_map(&map).unwrap();
-    assert!(settings.validate().is_ok());
+    for weak in ["too-short", "local-dev-only-replace-with-secrets-token-urlsafe-32"] {
+        map.insert("SECRET_KEY".to_string(), weak.to_string());
+        assert!(Settings::from_map(&map).unwrap().validate().is_err(), "{weak} was accepted");
+    }
+
+    map.insert("SECRET_KEY".to_string(), "k".repeat(32));
+    assert!(Settings::from_map(&map).unwrap().validate().is_ok());
+
+    map.insert("FIRST_SUPERUSER_PASSWORD".to_string(), "Admin@1234".to_string());
+    assert!(
+        Settings::from_map(&map).unwrap().validate().is_err(),
+        "the example password was accepted"
+    );
 
     map.insert("ENVIRONMENT".to_string(), "local".to_string());
     map.insert("SECRET_KEY".to_string(), "changethis".to_string());
     assert!(Settings::from_map(&map).unwrap().validate().is_ok());
+}
+
+#[test]
+fn an_unset_environment_is_production() {
+    let settings = Settings::from_map(&HashMap::new()).unwrap();
+    assert_eq!(settings.environment, "production");
+    assert!(!settings.api_docs_enabled());
+    assert!(settings.validate().is_err(), "the default secrets must not boot");
 }
 
 #[test]

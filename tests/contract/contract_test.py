@@ -3,9 +3,10 @@
 
     python contract_test.py                         # http://localhost:8000, admin@example.com / Admin@1234
     python contract_test.py --base http://api.localhost
-    python contract_test.py --local                 # also check the local-only /private routes
+    python contract_test.py --local                 # also check the docs and the local-only /private routes
 
-Standard library only. Exit code 0 when every check passes.
+Works with both response shapes of the contract, and finds out which one the backend speaks from
+its health check. Standard library only. Exit code 0 when every check passes.
 """
 
 from __future__ import annotations
@@ -23,12 +24,15 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 USER_KEYS = {"id", "email", "is_active", "is_superuser", "full_name"}
 NOTE_KEYS = {"id", "title", "content", "owner_id", "created_at", "updated_at"}
+TOKEN_PATH = "/base/login/access-token"
 
 
 class Client:
-    def __init__(self, base: str, prefix: str):
+    def __init__(self, base: str, prefix: str, report: "Report"):
         self.base = base.rstrip("/")
         self.prefix = prefix
+        self.report = report
+        self.enveloped = False
 
     def call(self, method, path, *, token=None, json_body=None, form=None, raw=False):
         url = f"{self.base}{path}" if raw else f"{self.base}{self.prefix}{path}"
@@ -54,7 +58,39 @@ class Client:
                 parsed = json.loads(body)
             except ValueError:
                 parsed = body.decode("utf-8", "replace")
+        if self.enveloped and not raw and not outside_envelope(path, status):
+            parsed = self.open_envelope(f"{method} {path}", status, parsed, hdrs)
         return status, parsed, hdrs
+
+    def open_envelope(self, what, status, body, headers):
+        """Check the envelope and hand back the bare shape the checks below read."""
+        meta = body.get("meta") if isinstance(body, dict) else None
+        ok = (
+            isinstance(meta, dict)
+            and set(body) == {"code", "data", "meta"}
+            and meta.get("status") == status
+            and meta.get("request_id")
+            and meta.get("request_id") == headers.get("X-Correlation-Id")
+        )
+        if ok and status < 400:
+            ok = body["code"] == "SUCCESS"
+        elif ok:
+            ok = body["code"] != "SUCCESS" and body["data"] is None and isinstance(meta.get("message"), str)
+        if not ok:
+            self.report.check(f"{what} -> envelope", False, f"{status} {json.dumps(body)[:200]}")
+            return body
+        return body["data"] if status < 400 else {"detail": meta["message"], "code": body["code"]}
+
+    def check_code(self, body, expected):
+        """Business codes exist only in the envelope."""
+        if self.enveloped:
+            got = body.get("code") if isinstance(body, dict) else None
+            self.report.check(f"  code {expected}", got == expected, str(got))
+
+
+def outside_envelope(path, status):
+    """The answers the contract leaves bare."""
+    return status == 204 or path == "/openapi.json" or (path == TOKEN_PATH and status == 200)
 
 
 class Report:
@@ -80,23 +116,31 @@ def detail_ok(body):
 
 
 def run(args) -> int:
-    c = Client(args.base, args.prefix)
     r = Report()
+    c = Client(args.base, args.prefix, r)
     short = lambda b: json.dumps(b)[:160] if not isinstance(b, str) else b[:160]
 
     print("system")
-    s, b, _ = c.call("GET", "/utils/health-check")
+    s, b, h = c.call("GET", "/utils/health-check")
+    c.enveloped = isinstance(b, dict) and "code" in b and "meta" in b
+    print(f"  response shape: {'envelope' if c.enveloped else 'bare'}")
+    if c.enveloped:
+        b = c.open_envelope("GET /utils/health-check", s, b, h)
     r.check("GET /utils/health-check -> true", s == 200 and b is True, f"{s} {short(b)}")
-    for path in ("/docs", "/sdoc"):
-        s, _, _ = c.call("GET", path, raw=True)
-        r.check(f"GET {path} -> 200", s == 200, str(s))
-    s, b, _ = c.call("GET", "/openapi.json")
-    r.check("GET /openapi.json -> json", s == 200 and isinstance(b, dict) and "paths" in b, f"{s}")
+    s, b, _ = c.call("GET", "/no-such-route")
+    r.check("unknown route -> 404", s == 404, f"{s} {short(b)}")
+    if args.local:
+        for path in ("/docs", "/sdoc"):
+            s, _, _ = c.call("GET", path, raw=True)
+            r.check(f"GET {path} -> 200", s == 200, str(s))
+        s, b, _ = c.call("GET", "/openapi.json")
+        r.check("GET /openapi.json -> json", s == 200 and isinstance(b, dict) and "paths" in b, f"{s}")
 
     print("login")
-    s, b, _ = c.call("POST", "/base/login/access-token", form={"username": args.email, "password": "definitely-wrong"})
+    s, b, _ = c.call("POST", TOKEN_PATH, form={"username": args.email, "password": "definitely-wrong"})
     r.check("wrong password -> 400 detail", s == 400 and isinstance(b, dict) and b.get("detail") == "Incorrect email or password", f"{s} {short(b)}")
-    s, b, _ = c.call("POST", "/base/login/access-token", form={"username": args.email, "password": args.password})
+    c.check_code(b, "AUTH_BAD_CREDENTIALS")
+    s, b, _ = c.call("POST", TOKEN_PATH, form={"username": args.email, "password": args.password})
     ok = s == 200 and isinstance(b, dict) and isinstance(b.get("access_token"), str) and str(b.get("token_type", "")).lower() == "bearer"
     r.check("login -> {access_token, token_type:bearer}", ok, f"{s} {short(b)}")
     if not ok:
@@ -110,6 +154,7 @@ def run(args) -> int:
 
     s, b, h = c.call("GET", "/base/login/me")
     r.check("no token -> 401 Not authenticated", s == 401 and isinstance(b, dict) and b.get("detail") == "Not authenticated", f"{s} {short(b)}")
+    c.check_code(b, "UNAUTHORIZED")
     s, b, h = c.call("GET", "/base/login/me", token="not-a-jwt")
     r.check("bad token -> 401 Could not validate credentials", s == 401 and isinstance(b, dict) and b.get("detail") == "Could not validate credentials", f"{s} {short(b)}")
     r.check("401 has WWW-Authenticate: Bearer", str(h.get("WWW-Authenticate", "")).lower().startswith("bearer"), str(h.get("WWW-Authenticate")))
@@ -122,6 +167,7 @@ def run(args) -> int:
     user_id = b.get("id") if isinstance(b, dict) else None
     s, b, _ = c.call("POST", "/base/users/admin", token=admin, json_body={"email": email, "password": pw})
     r.check("duplicate email -> 400 detail", s == 400 and detail_ok(b), f"{s} {short(b)}")
+    c.check_code(b, "USER_EMAIL_TAKEN")
     s, b, _ = c.call("GET", "/base/users/admin?skip=0&limit=100", token=admin)
     r.check("GET /base/users/admin -> {data,count}", s == 200 and isinstance(b, dict) and isinstance(b.get("data"), list) and isinstance(b.get("count"), int) and b["count"] >= 2, f"{s} {short(b)}")
     if isinstance(b, dict) and isinstance(b.get("data"), list) and b["data"]:
@@ -129,7 +175,7 @@ def run(args) -> int:
         emails = [u["email"] for u in b["data"]]
         r.check("list ordered by email", emails == sorted(emails), str(emails[:4]))
 
-    s, b, _ = c.call("POST", "/base/login/access-token", form={"username": email, "password": pw})
+    s, b, _ = c.call("POST", TOKEN_PATH, form={"username": email, "password": pw})
     r.check("new user can log in", s == 200 and isinstance(b, dict) and "access_token" in b, f"{s} {short(b)}")
     user = b.get("access_token") if isinstance(b, dict) else None
 
@@ -169,6 +215,7 @@ def run(args) -> int:
         note_id = b.get("id") if isinstance(b, dict) else None
         s, b, _ = c.call("POST", "/sample/notes", token=user, json_body={"title": "   "})
         r.check("blank title -> 422 detail", s == 422 and detail_ok(b), f"{s} {short(b)}")
+        c.check_code(b, "VALIDATION_FAILED")
         s, b, _ = c.call("POST", "/sample/notes", token=user, json_body={"title": ""})
         r.check("empty title -> 422 detail", s == 422 and detail_ok(b), f"{s} {short(b)}")
         s, b, _ = c.call("POST", "/sample/notes", token=user, json_body={"content": "no title"})
@@ -195,6 +242,7 @@ def run(args) -> int:
         r.check("other owner DELETE -> 403", s == 403 and detail_ok(b), f"{s} {short(b)}")
         s, b, _ = c.call("GET", f"/sample/notes/{uuid.uuid4()}", token=user)
         r.check("unknown note -> 404 Note not found", s == 404 and isinstance(b, dict) and b.get("detail") == "Note not found", f"{s} {short(b)}")
+        c.check_code(b, "NOT_FOUND")
         s, b, _ = c.call("GET", "/sample/notes/not-a-uuid", token=user)
         r.check("malformed note id -> 422", s == 422 and detail_ok(b), f"{s} {short(b)}")
 
@@ -210,7 +258,7 @@ def run(args) -> int:
         c.call("POST", "/sample/notes", token=admin, json_body={"title": "x"})
         s, b, _ = c.call("DELETE", f"/base/users/{user_id}/admin", token=admin)
         r.check("DELETE user -> {message}", s == 200 and isinstance(b, dict) and isinstance(b.get("message"), str), f"{s} {short(b)}")
-        s, b, _ = c.call("POST", "/base/login/access-token", form={"username": email, "password": pw})
+        s, b, _ = c.call("POST", TOKEN_PATH, form={"username": email, "password": pw})
         r.check("deleted user cannot log in", s == 400, f"{s} {short(b)}")
 
     if args.local:
@@ -236,7 +284,7 @@ def main() -> int:
     p.add_argument("--prefix", default="/api/v1")
     p.add_argument("--email", default="admin@example.com")
     p.add_argument("--password", default="Admin@1234")
-    p.add_argument("--local", action="store_true", help="also check /private routes (ENVIRONMENT=local)")
+    p.add_argument("--local", action="store_true", help="also check the docs and /private routes (ENVIRONMENT=local)")
     p.add_argument("--jobs", action="store_true", help="with --local: enqueue a ping job (needs Redis)")
     return run(p.parse_args())
 

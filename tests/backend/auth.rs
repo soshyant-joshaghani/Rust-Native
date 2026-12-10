@@ -64,7 +64,7 @@ async fn login_inactive_user_is_400() {
 }
 
 #[tokio::test]
-async fn login_missing_fields_is_422_with_string_detail() {
+async fn login_missing_fields_is_422_with_a_message() {
     let app = TestApp::new();
     let request = axum::http::Request::builder()
         .method("POST")
@@ -74,7 +74,8 @@ async fn login_missing_fields_is_422_with_string_detail() {
         .unwrap();
     let reply = app.dispatch(request).await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(reply.body["detail"].is_string());
+    assert_eq!(reply.code(), "VALIDATION_FAILED");
+    assert!(!reply.detail().is_empty());
 }
 
 #[tokio::test]

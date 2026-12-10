@@ -17,7 +17,7 @@ cd backend
 # Cargo.lock is committed; `cargo generate-lockfile` recreates it
 cargo test                # integration tests from ../tests/backend
 cargo run --bin api       # listens on APP_HOST:APP_PORT (default 0.0.0.0:8000)
-cargo run --bin worker    # BRPOP foxg:jobs
+cargo run --bin worker    # runs the jobs queued in Redis
 ```
 
 Configuration is read from the environment, then `.env` in `.`, `..`, `../..`. Migrations come from

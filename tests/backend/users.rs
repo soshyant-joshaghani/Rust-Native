@@ -88,7 +88,7 @@ async fn list_users_is_ordered_by_email_and_paginated() {
         .get(&format!("{}?skip=abc", ADMIN_LIST), Some(&token))
         .await;
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(bad.body["detail"].is_string());
+    assert!(!bad.detail().is_empty());
 }
 
 #[tokio::test]
@@ -146,17 +146,17 @@ async fn create_user_rejects_duplicates_and_bad_input() {
         )
         .await;
     assert_eq!(short.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(short.body["detail"].is_string());
+    assert!(!short.detail().is_empty());
 
     let missing = app
         .post(ADMIN_LIST, Some(&token), json!({"email": "x@example.com"}))
         .await;
     assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(missing.body["detail"].is_string());
+    assert!(!missing.detail().is_empty());
 
     let not_json = app.send("POST", ADMIN_LIST, Some(&token), None).await;
     assert_eq!(not_json.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(not_json.body["detail"].is_string());
+    assert!(!not_json.detail().is_empty());
 
     let forbidden = app
         .post(

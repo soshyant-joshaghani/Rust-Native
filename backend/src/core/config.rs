@@ -34,7 +34,21 @@ pub struct Settings {
     pub app_port: u16,
     pub bcrypt_cost: u32,
     pub migrations_dir: Option<String>,
+    /// Publish `/docs`, `/sdoc` and the OpenAPI document outside `local`.
+    pub expose_api_docs: bool,
+    pub postgres_max_pool_size: u32,
+    /// Seconds before PostgreSQL cancels a statement. `0` means never.
+    pub postgres_command_timeout: u64,
 }
+
+/// Secrets that ship in this repository, so everyone who has read it knows them.
+const PLACEHOLDER_SECRETS: [&str; 3] = [
+    "changethis",
+    "change-me",
+    "local-dev-only-replace-with-secrets-token-urlsafe-32",
+];
+const PLACEHOLDER_PASSWORDS: [&str; 3] = ["changethis", "change-me", "Admin@1234"];
+const SECRET_KEY_MIN_LENGTH: usize = 32;
 
 fn num<T: FromStr>(value: Option<String>, key: &str, default: T) -> Result<T, ConfigError> {
     match value {
@@ -81,7 +95,8 @@ impl Settings {
             get(key).unwrap_or_else(|| default.to_string())
         };
 
-        let environment = text("ENVIRONMENT", "local");
+        // Unset means production: a server that forgot to say where it runs gets the strict rules.
+        let environment = text("ENVIRONMENT", "production");
         if environment != "local" && environment != "staging" && environment != "production" {
             return Err(ConfigError::Invalid("ENVIRONMENT".to_string(), environment));
         }
@@ -113,6 +128,20 @@ impl Settings {
             app_port: num(get("APP_PORT"), "APP_PORT", 8000)?,
             bcrypt_cost: num(get("BCRYPT_COST"), "BCRYPT_COST", 12)?,
             migrations_dir: get("MIGRATIONS_DIR"),
+            expose_api_docs: matches!(
+                text("EXPOSE_API_DOCS", "").trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            ),
+            postgres_max_pool_size: num(
+                get("POSTGRES_MAX_POOL_SIZE"),
+                "POSTGRES_MAX_POOL_SIZE",
+                20,
+            )?,
+            postgres_command_timeout: num(
+                get("POSTGRES_COMMAND_TIMEOUT"),
+                "POSTGRES_COMMAND_TIMEOUT",
+                60,
+            )?,
         })
     }
 
@@ -139,19 +168,28 @@ impl Settings {
         self.environment == "local"
     }
 
-    /// Outside `local`, refuse the placeholder secrets.
+    pub fn api_docs_enabled(&self) -> bool {
+        self.is_local() || self.expose_api_docs
+    }
+
+    /// Outside `local`, refuse a secret that is public (it ships in this repository) or guessable.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !self.is_local() {
-            if self.secret_key == "changethis" {
-                return Err(ConfigError::Insecure(
-                    "SECRET_KEY must be set in production".to_string(),
-                ));
-            }
-            if self.first_superuser_password == "changethis" {
-                return Err(ConfigError::Insecure(
-                    "FIRST_SUPERUSER_PASSWORD must be set in production".to_string(),
-                ));
-            }
+        if self.is_local() {
+            return Ok(());
+        }
+        if PLACEHOLDER_SECRETS.contains(&self.secret_key.as_str())
+            || self.secret_key.len() < SECRET_KEY_MIN_LENGTH
+        {
+            return Err(ConfigError::Insecure(format!(
+                "SECRET_KEY must be set to your own random value of at least {SECRET_KEY_MIN_LENGTH} characters when ENVIRONMENT is {}",
+                self.environment
+            )));
+        }
+        if PLACEHOLDER_PASSWORDS.contains(&self.first_superuser_password.as_str()) {
+            return Err(ConfigError::Insecure(format!(
+                "FIRST_SUPERUSER_PASSWORD must be changed from the example when ENVIRONMENT is {}",
+                self.environment
+            )));
         }
         Ok(())
     }

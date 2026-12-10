@@ -46,7 +46,7 @@ async fn private_create_user_in_local() {
         )
         .await;
     assert_eq!(short.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(short.body["detail"].is_string());
+    assert!(!short.detail().is_empty());
 }
 
 #[tokio::test]

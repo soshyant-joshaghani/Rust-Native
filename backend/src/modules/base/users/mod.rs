@@ -1,3 +1,4 @@
+pub mod codes;
 pub mod repository;
 pub mod router;
 pub mod schemas;

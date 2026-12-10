@@ -5,6 +5,8 @@ pub mod db;
 pub mod error;
 pub mod jobs;
 pub mod openapi;
+pub mod request_id;
+pub mod response;
 pub mod security;
 pub mod state;
 

@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::core::api::{get, post, CurrentUser, Form};
 use crate::core::error::ApiResult;
+use crate::core::response::Raw;
 use crate::core::security;
 use crate::core::state::AppState;
 use crate::modules::base::auth::Token;
@@ -25,10 +26,12 @@ pub fn router() -> ApiRouter<AppState> {
         .api_route("/login/me", get(read_users_me))
 }
 
+/// Answers outside the envelope: OAuth2 fixes this body, and Swagger's login button reads it.
+/// A failure here is still the envelope.
 async fn login_access_token(
     State(state): State<AppState>,
     Form(form): Form<LoginForm>,
-) -> ApiResult<Json<Token>> {
+) -> ApiResult<Raw<Json<Token>>> {
     let user = UserService::new(&state)
         .authenticate(&form.username, &form.password)
         .await?;
@@ -38,10 +41,10 @@ async fn login_access_token(
         state.config.access_token_expire_minutes,
     )
     .map_err(crate::core::error::ApiError::internal)?;
-    Ok(Json(Token {
+    Ok(Raw(Json(Token {
         access_token: token,
         token_type: "bearer".to_string(),
-    }))
+    })))
 }
 
 async fn read_users_me(CurrentUser(user): CurrentUser) -> ApiResult<Json<UserPublic>> {

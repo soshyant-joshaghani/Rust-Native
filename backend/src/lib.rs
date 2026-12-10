@@ -5,20 +5,36 @@
 pub mod core;
 pub mod modules;
 
+use std::any::Any;
+
 use aide::axum::ApiRouter;
+use axum::extract::Request;
 use axum::http::HeaderValue;
+use axum::response::{IntoResponse, Response};
 use axum::Router;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
-use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tower_http::LatencyUnit;
-use tracing::Level;
+use tracing::{Level, Span};
 
 use crate::core::config::Settings;
 use crate::core::error::ApiError;
 use crate::core::state::AppState;
+use crate::core::{request_id, response};
 
 async fn not_found() -> ApiError {
     ApiError::not_found("Not Found")
+}
+
+/// A handler that panicked answers like any other server error, instead of dropping the connection.
+fn on_panic(panic: Box<dyn Any + Send + 'static>) -> Response {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic");
+    ApiError::internal(format!("handler panicked: {message}")).into_response()
 }
 
 fn cors_layer(settings: &Settings) -> CorsLayer {
@@ -32,6 +48,7 @@ fn cors_layer(settings: &Settings) -> CorsLayer {
         .allow_credentials(true)
         .allow_methods(AllowMethods::mirror_request())
         .allow_headers(AllowHeaders::mirror_request())
+        .expose_headers([request_id::HEADER])
 }
 
 /// Build the full application router from a prepared [`AppState`].
@@ -47,21 +64,32 @@ pub fn build_router(state: AppState) -> Router {
 
     let prefix = settings.api_v1_str.clone();
     let app: Router<AppState> = Router::new()
-        .nest(&prefix, api)
+        // Everything under the prefix answers in the envelope (core::response).
+        .nest(&prefix, api.layer(axum::middleware::from_fn(response::envelope)))
         .merge(crate::core::openapi::router::<AppState>(&settings, doc))
         .fallback(not_found);
 
-    app.layer(cors_layer(&settings))
-        .layer(access_log_layer())
+    // One INFO line per request: id, method, path, status, latency.
+    // Quiet it with `RUST_LOG=info,tower_http=warn`.
+    let access_log = TraceLayer::new_for_http()
+        .make_span_with(request_span)
+        .on_response(DefaultOnResponse::new().level(Level::INFO).latency_unit(LatencyUnit::Millis));
+
+    // The last layer added runs first: the request id exists before anything can log or answer.
+    app.layer(CatchPanicLayer::custom(on_panic))
+        .layer(cors_layer(&settings))
+        .layer(access_log)
+        .layer(axum::middleware::from_fn(request_id::assign))
         .with_state(state)
 }
 
-/// One INFO line per request: method, path, status, latency (like uvicorn's access log).
-/// Quiet it with `RUST_LOG=info,tower_http=warn`.
-fn access_log_layer() -> TraceLayer<
-    tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
-> {
-    TraceLayer::new_for_http()
-        .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
-        .on_response(DefaultOnResponse::new().level(Level::INFO).latency_unit(LatencyUnit::Millis))
+/// The query string is left out of the log, because it can carry a token.
+fn request_span(request: &Request) -> Span {
+    let id = request_id::current().map(|id| id.to_string()).unwrap_or_default();
+    tracing::info_span!(
+        "request",
+        request_id = %id,
+        method = %request.method(),
+        path = %request.uri().path(),
+    )
 }
