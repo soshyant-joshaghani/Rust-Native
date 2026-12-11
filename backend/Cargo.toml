@@ -45,6 +45,19 @@ path = "../tests/backend/jobs.rs"
 name = "envelope"
 path = "../tests/backend/envelope.rs"
 
+[[test]]
+name = "hardening"
+path = "../tests/backend/hardening.rs"
+
+[[test]]
+name = "db_policy"
+path = "../tests/backend/db_policy.rs"
+
+[features]
+# Settings::for_tests() and a bcrypt cost below the production floor. Never enabled in a build that
+# ships: the integration tests switch it on through the dev-dependency below.
+test-support = []
+
 [dependencies]
 aide = { version = "0.15", features = ["axum", "axum-json", "axum-query", "axum-form", "swagger", "scalar"] }
 schemars = { version = "0.9", features = ["uuid1", "chrono04"] }
@@ -53,6 +66,7 @@ async-trait = "0.1"
 axum = "0.8"
 bcrypt = "0.16"
 chrono = { version = "0.4", features = ["serde"] }
+hkdf = "0.12"
 jsonwebtoken = "9"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 serde = { version = "1", features = ["derive"] }
@@ -68,6 +82,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+# Itself, with the test-support feature: Cargo unifies it into the test builds only.
+rust-native = { path = ".", features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

@@ -1,0 +1,82 @@
+# The same gates as AGENTS.md "Definition of done". No end-to-end browser tests here: the backend tests use
+# in-memory fakes, and the wire contract is checked against a running stack with `test contract`.
+
+stages:
+  - check
+
+default:
+  interruptible: true
+
+variables:
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  CARGO_TERM_COLOR: always
+
+.rust:
+  image: rust:1
+  before_script:
+    - rustup component add rustfmt clippy
+  cache:
+    key: cargo-$CI_COMMIT_REF_SLUG
+    paths:
+      - .cargo/registry
+      - backend/target
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+backend:fmt:
+  extends: .rust
+  stage: check
+  script:
+    - cd backend
+    - cargo fmt --check
+
+backend:clippy:
+  extends: .rust
+  stage: check
+  script:
+    - cd backend
+    - cargo clippy --all-targets -- -D warnings
+
+backend:test:
+  extends: .rust
+  stage: check
+  script:
+    - cd backend
+    - cargo test
+
+# Known-vulnerable dependencies. A new advisory can fail a pipeline nobody touched, so it does not block merges.
+backend:audit:
+  extends: .rust
+  stage: check
+  allow_failure: true
+  script:
+    - cargo install cargo-audit --locked
+    - cd backend
+    - cargo audit
+
+# The generated files must be what the routes produce now: the frontend developer reads only docs/frontend/.
+api:types-current:
+  extends: .rust
+  stage: check
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq python3 python3-pip git
+    - python3 -m pip install --break-system-packages -q -r __ctrl__/requirements.txt
+  script:
+    - python3 __ctrl__/main.py api types
+    - git diff --exit-code -- docs/frontend/api-endpoints.md frontend/src/lib/api/schema.ts
+
+frontend:check:
+  image: node:22
+  stage: check
+  cache:
+    key: npm-$CI_COMMIT_REF_SLUG
+    paths:
+      - .npm
+  script:
+    - npm ci --cache .npm --prefer-offline
+    - npm test
+    - npm run check
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH

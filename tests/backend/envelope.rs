@@ -1,4 +1,4 @@
-//! The wire shape promised by `docs/api-contract.md`.
+//! The wire shape promised by `docs/frontend/api-contract.md`.
 
 mod common;
 
@@ -8,7 +8,13 @@ use common::{TestApp, PASSWORD};
 use serde_json::{json, Value};
 
 fn request_id_header(reply: &common::Reply) -> String {
-    reply.headers.get("x-correlation-id").unwrap().to_str().unwrap().to_string()
+    reply
+        .headers
+        .get("x-correlation-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
 }
 
 #[tokio::test]
@@ -18,7 +24,10 @@ async fn a_success_is_wrapped() {
     assert_eq!(reply.json["code"], "SUCCESS");
     assert_eq!(reply.json["data"], true);
     assert_eq!(reply.json["meta"]["status"], 200);
-    assert!(reply.json["meta"]["timestamp"].as_str().unwrap().ends_with('Z'));
+    assert!(reply.json["meta"]["timestamp"]
+        .as_str()
+        .unwrap()
+        .ends_with('Z'));
     assert_eq!(reply.json["meta"]["request_id"], request_id_header(&reply));
     assert!(reply.json["meta"].get("message").is_none());
 }
@@ -28,7 +37,11 @@ async fn a_created_answer_keeps_its_status() {
     let app = TestApp::new();
     let user = app.add_regular("alice@example.com").await;
     let reply = app
-        .post("/api/v1/sample/notes", Some(&app.token_for(&user)), json!({ "title": "t" }))
+        .post(
+            "/api/v1/sample/notes",
+            Some(&app.token_for(&user)),
+            json!({ "title": "t" }),
+        )
         .await;
     assert_eq!(reply.status, StatusCode::CREATED);
     assert_eq!(reply.json["code"], "SUCCESS");
@@ -53,7 +66,9 @@ async fn a_failure_has_the_same_shape_and_null_data() {
 #[tokio::test]
 async fn a_framework_failure_is_enveloped_too() {
     let app = TestApp::new();
-    let reply = app.send("DELETE", "/api/v1/utils/health-check", None, None).await;
+    let reply = app
+        .send("DELETE", "/api/v1/utils/health-check", None, None)
+        .await;
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(reply.code(), "METHOD_NOT_ALLOWED");
     assert!(reply.headers.get("allow").is_some());
@@ -64,7 +79,11 @@ async fn a_validation_failure_names_the_field() {
     let app = TestApp::new();
     let user = app.add_regular("alice@example.com").await;
     let reply = app
-        .post("/api/v1/sample/notes", Some(&app.token_for(&user)), json!({ "title": "   " }))
+        .post(
+            "/api/v1/sample/notes",
+            Some(&app.token_for(&user)),
+            json!({ "title": "   " }),
+        )
         .await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(reply.code(), "VALIDATION_FAILED");
@@ -75,10 +94,19 @@ async fn a_validation_failure_names_the_field() {
 async fn failures_a_client_branches_on_have_their_own_codes() {
     let app = TestApp::new();
     let admin = app.add_admin().await;
-    app.add_user("sleepy@example.com", PASSWORD, false, false).await;
+    app.add_user("sleepy@example.com", PASSWORD, false, false)
+        .await;
 
-    assert_eq!(app.login("admin@example.com", "wrong-password").await.code(), "AUTH_BAD_CREDENTIALS");
-    assert_eq!(app.login("sleepy@example.com", PASSWORD).await.code(), "AUTH_INACTIVE_USER");
+    assert_eq!(
+        app.login("admin@example.com", "wrong-password")
+            .await
+            .code(),
+        "AUTH_BAD_CREDENTIALS"
+    );
+    assert_eq!(
+        app.login("sleepy@example.com", PASSWORD).await.code(),
+        "AUTH_INACTIVE_USER"
+    );
 
     let duplicate = app
         .post(
@@ -120,11 +148,16 @@ async fn the_spec_describes_what_is_on_the_wire() {
     let app = TestApp::new();
     let spec = app.get("/api/v1/openapi.json", None).await.json;
     let schema = |path: &str| {
-        spec["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"].clone()
+        spec["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+            .clone()
     };
 
     let wrapped = schema("/base/login/me");
-    assert_eq!(wrapped["properties"]["code"]["enum"], json!(["SUCCESS"]), "{wrapped}");
+    assert_eq!(
+        wrapped["properties"]["code"]["enum"],
+        json!(["SUCCESS"]),
+        "{wrapped}"
+    );
     assert!(wrapped["properties"]["data"].is_object());
     let meta = wrapped["properties"]["meta"]["$ref"].as_str().unwrap();
     assert!(
@@ -142,6 +175,10 @@ async fn the_spec_describes_what_is_on_the_wire() {
 async fn the_docs_are_not_published_in_production() {
     let app = TestApp::with_environment("production");
     for path in ["/docs", "/sdoc", "/api/v1/openapi.json"] {
-        assert_eq!(app.get(path, None).await.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            app.get(path, None).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
     }
 }

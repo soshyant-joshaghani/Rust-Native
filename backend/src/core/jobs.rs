@@ -5,8 +5,14 @@
 //! to `foxg:jobs:dead`. A worker that dies mid-job loses nothing: the next one puts it back. So a
 //! job can run twice, and every task has to be safe to repeat.
 //!
-//! Payload: `{"id","task","args","enqueued_at"}` and, on retries, `"attempt"`, `"not_before"`,
+//! Payload: `{"id","task","args","enqueued_at"}`, `"request_id"` (the id of the HTTP request that
+//! enqueued it, when there was one: the worker puts it on every log line of the job, so a request
+//! and what it caused can be found with one search) and, on retries, `"attempt"`, `"not_before"`,
 //! `"last_error"`.
+//!
+//! Redis connections: the API enqueues with `LPUSH` on the shared [`RedisPool`]; the consumer's
+//! blocking `BLMOVE` has a connection of its own, and the heartbeat has another, so neither can
+//! stall the other or the cache.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -17,13 +23,20 @@ use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use redis::aio::MultiplexedConnection;
 use serde::{Deserialize, Serialize};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::core::cache::RedisPool;
+use crate::core::request_id;
 
 pub const QUEUE_KEY: &str = "foxg:jobs";
 pub const WORKING_KEY: &str = "foxg:jobs:working";
 pub const DEAD_KEY: &str = "foxg:jobs:dead";
+/// Set by the worker every [`HEARTBEAT_EVERY`] with an expiry of [`HEARTBEAT_TTL_SECS`]: when the key
+/// is gone, no worker is alive. The API's readiness check reads it.
+pub const HEARTBEAT_KEY: &str = "foxg:worker:heartbeat";
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+pub const HEARTBEAT_TTL_SECS: u64 = 30;
 /// A failed task is tried again at most this many times.
 pub const MAX_RETRIES: u32 = 3;
 /// The newest dead jobs that are kept, so the list cannot grow for ever.
@@ -43,6 +56,9 @@ pub struct Job {
     #[serde(default)]
     pub args: serde_json::Value,
     pub enqueued_at: String,
+    /// The `X-Correlation-Id` of the request that enqueued the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     /// How many times it has failed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attempt: u32,
@@ -60,6 +76,7 @@ impl Job {
             task: task.to_string(),
             args,
             enqueued_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+            request_id: request_id::current().map(|id| id.to_string()),
             attempt: 0,
             not_before: None,
             last_error: None,
@@ -187,12 +204,23 @@ pub async fn process(payload: &str) -> Outcome {
             return Outcome::Dead(payload.to_string());
         }
     };
+    // Every line the job logs carries its id and the id of the request that enqueued it.
+    let span = tracing::info_span!(
+        "job",
+        job_id = %job.id,
+        task = %job.task,
+        request_id = %job.request_id.as_deref().unwrap_or("-"),
+    );
+    process_job(job, payload).instrument(span).await
+}
+
+async fn process_job(job: Job, payload: &str) -> Outcome {
     if job.not_before.is_some_and(|due| due > Utc::now()) {
         return Outcome::NotDue;
     }
     // On a task of its own, so a panic fails the job instead of taking the worker down with it.
     let running = job.clone();
-    let result = tokio::spawn(async move { run_task(&running).await })
+    let result = tokio::spawn(async move { run_task(&running).await }.in_current_span())
         .await
         .unwrap_or_else(|err| Err(TaskError::Failed(format!("task panicked: {err}"))));
     match result {
@@ -201,7 +229,12 @@ pub async fn process(payload: &str) -> Outcome {
             Outcome::Done
         }
         Err(TaskError::Unknown(name)) => {
-            tracing::error!("job {}: unknown task '{}'; moved to {}", job.id, name, DEAD_KEY);
+            tracing::error!(
+                "job {}: unknown task '{}'; moved to {}",
+                job.id,
+                name,
+                DEAD_KEY
+            );
             Outcome::Dead(payload.to_string())
         }
         Err(TaskError::Failed(reason)) => after_failure(job, &reason),
@@ -269,10 +302,18 @@ async fn settle(
         }
         Outcome::Dead(payload) => {
             pipe.cmd("LPUSH").arg(DEAD_KEY).arg(payload).ignore();
-            pipe.cmd("LTRIM").arg(DEAD_KEY).arg(0).arg(DEAD_KEEP - 1).ignore();
+            pipe.cmd("LTRIM")
+                .arg(DEAD_KEY)
+                .arg(0)
+                .arg(DEAD_KEEP - 1)
+                .ignore();
         }
     }
-    pipe.cmd("LREM").arg(WORKING_KEY).arg(1).arg(claimed).ignore();
+    pipe.cmd("LREM")
+        .arg(WORKING_KEY)
+        .arg(1)
+        .arg(claimed)
+        .ignore();
     pipe.query_async(conn).await
 }
 
@@ -293,7 +334,10 @@ async fn reclaim(conn: &mut MultiplexedConnection) -> redis::RedisResult<()> {
         moved += 1;
     }
     if moved > 0 {
-        tracing::warn!("re-queued {} job(s) a previous worker did not finish", moved);
+        tracing::warn!(
+            "re-queued {} job(s) a previous worker did not finish",
+            moved
+        );
     }
     Ok(())
 }
@@ -329,11 +373,56 @@ async fn serve(
     }
 }
 
+/// Says "a worker is alive" in Redis until `stop` resolves. Its own connection, so a consumer that
+/// is blocked on `BLMOVE` or busy with a long task cannot make the worker look dead.
+async fn heartbeat(redis_url: String, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let pool = match RedisPool::new(&redis_url) {
+        Ok(pool) => pool,
+        Err(err) => {
+            tracing::error!("heartbeat disabled, bad Redis URL: {}", err);
+            return;
+        }
+    };
+    let mut beating = true;
+    loop {
+        let sent = match pool.connection().await {
+            Ok(mut conn) => {
+                let result: redis::RedisResult<()> = redis::cmd("SET")
+                    .arg(HEARTBEAT_KEY)
+                    .arg(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true))
+                    .arg("EX")
+                    .arg(HEARTBEAT_TTL_SECS)
+                    .query_async(&mut conn)
+                    .await;
+                result.map_err(|err| err.to_string())
+            }
+            Err(err) => Err(err),
+        };
+        match (sent, beating) {
+            (Err(err), true) => {
+                tracing::warn!("worker heartbeat failed ({err}); the API will report no worker");
+                beating = false;
+            }
+            (Ok(()), false) => {
+                tracing::info!("worker heartbeat is back");
+                beating = true;
+            }
+            _ => {}
+        }
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = tokio::time::sleep(HEARTBEAT_EVERY) => {}
+        }
+    }
+}
+
 /// The worker loop. Returns on Ctrl+C / SIGTERM.
 pub async fn run_worker(redis_url: &str) -> anyhow::Result<()> {
     let client = redis::Client::open(redis_url)?;
     let mut shutdown = Box::pin(crate::core::shutdown_signal());
     let mut reclaimed = false;
+    let (stop_heartbeat, stopped) = tokio::sync::watch::channel(false);
+    let beat = tokio::spawn(heartbeat(redis_url.to_string(), stopped));
     tracing::info!("worker started, waiting for jobs on {}", QUEUE_KEY);
 
     while let Err(err) = serve(&client, &mut shutdown, &mut reclaimed).await {
@@ -343,6 +432,8 @@ pub async fn run_worker(redis_url: &str) -> anyhow::Result<()> {
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
+    let _ = stop_heartbeat.send(true);
+    let _ = beat.await;
     tracing::info!("worker shutting down");
     Ok(())
 }

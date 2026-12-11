@@ -13,7 +13,9 @@ use uuid::Uuid;
 use rust_native::build_router;
 use rust_native::core::cache::{Cache, InMemoryCache, NoopCache};
 use rust_native::core::config::Settings;
+use rust_native::core::health::StaticHealth;
 use rust_native::core::jobs::{InMemoryJobQueue, JobQueue};
+use rust_native::core::ratelimit::InMemoryRateLimiter;
 use rust_native::core::security;
 use rust_native::core::state::AppState;
 use rust_native::modules::apps::sample::repository::{InMemoryNoteRepository, NoteRepository};
@@ -35,7 +37,10 @@ pub struct Reply {
 impl Reply {
     /// The message of a failure.
     pub fn detail(&self) -> String {
-        self.json["meta"]["message"].as_str().unwrap_or("").to_string()
+        self.json["meta"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
     }
 
     pub fn code(&self) -> String {
@@ -51,6 +56,8 @@ pub struct TestApp {
     pub notes: Arc<InMemoryNoteRepository>,
     pub cache: Arc<InMemoryCache>,
     pub jobs: Arc<InMemoryJobQueue>,
+    pub limiter: Arc<InMemoryRateLimiter>,
+    pub health: Arc<StaticHealth>,
 }
 
 impl TestApp {
@@ -61,6 +68,11 @@ impl TestApp {
     pub fn with_environment(environment: &str) -> TestApp {
         let mut settings = Settings::for_tests();
         settings.environment = environment.to_string();
+        TestApp::build(settings, true)
+    }
+
+    /// The app with settings of the test's own (proxy hops, login limits, ...).
+    pub fn with_settings(settings: Settings) -> TestApp {
         TestApp::build(settings, true)
     }
 
@@ -83,7 +95,12 @@ impl TestApp {
         let noop_cache: Arc<dyn Cache> = Arc::new(NoopCache);
         let cache_dyn: Arc<dyn Cache> = if use_cache { real_cache } else { noop_cache };
 
-        let state = AppState::new(settings.clone(), users_dyn, notes_dyn, cache_dyn, jobs_dyn);
+        let limiter = Arc::new(InMemoryRateLimiter::new());
+        let health = Arc::new(StaticHealth::all_up());
+
+        let state = AppState::new(settings.clone(), users_dyn, notes_dyn, cache_dyn, jobs_dyn)
+            .with_limiter(limiter.clone())
+            .with_health(health.clone());
         let router = build_router(state.clone());
         TestApp {
             router,
@@ -93,6 +110,8 @@ impl TestApp {
             notes,
             cache,
             jobs,
+            limiter,
+            health,
         }
     }
 
@@ -112,13 +131,15 @@ impl TestApp {
             is_superuser,
             full_name: None,
             hashed_password: hashed,
+            security_stamp: security::new_security_stamp(),
         };
         self.users.create(user.clone()).await.unwrap();
         user
     }
 
     pub async fn add_admin(&self) -> User {
-        self.add_user("admin@example.com", PASSWORD, true, true).await
+        self.add_user("admin@example.com", PASSWORD, true, true)
+            .await
     }
 
     pub async fn add_regular(&self, email: &str) -> User {
@@ -126,7 +147,13 @@ impl TestApp {
     }
 
     pub fn token_for(&self, user: &User) -> String {
-        security::create_access_token(&user.id.to_string(), &self.settings.secret_key, 60).unwrap()
+        security::create_access_token(
+            &user.id.to_string(),
+            &user.security_stamp,
+            &self.settings.secret_key,
+            60,
+        )
+        .unwrap()
     }
 
     pub async fn dispatch(&self, request: Request<Body>) -> Reply {
@@ -190,14 +217,25 @@ impl TestApp {
 
     /// `POST /api/v1/base/login/access-token` with a urlencoded form.
     pub async fn login(&self, username: &str, password: &str) -> Reply {
-        let form = serde_urlencoded::to_string([("username", username), ("password", password)])
-            .unwrap();
-        let request = Request::builder()
+        self.login_with_headers(username, password, &[]).await
+    }
+
+    /// The same, with extra request headers (`x-forwarded-for`, ...).
+    pub async fn login_with_headers(
+        &self,
+        username: &str,
+        password: &str,
+        headers: &[(&str, &str)],
+    ) -> Reply {
+        let form =
+            serde_urlencoded::to_string([("username", username), ("password", password)]).unwrap();
+        let mut builder = Request::builder()
             .method("POST")
             .uri("/api/v1/base/login/access-token")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(form))
-            .unwrap();
-        self.dispatch(request).await
+            .header("content-type", "application/x-www-form-urlencoded");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        self.dispatch(builder.body(Body::from(form)).unwrap()).await
     }
 }

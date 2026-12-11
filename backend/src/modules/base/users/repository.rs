@@ -21,7 +21,8 @@ pub trait UserRepository: Send + Sync {
     async fn delete(&self, id: Uuid) -> ApiResult<()>;
 }
 
-const USER_COLUMNS: &str = "id, email, is_active, is_superuser, full_name, hashed_password";
+const USER_COLUMNS: &str =
+    "id, email, is_active, is_superuser, full_name, hashed_password, security_stamp";
 
 pub struct PgUserRepository {
     pool: PgPool,
@@ -76,7 +77,7 @@ impl UserRepository for PgUserRepository {
 
     async fn create(&self, user: User) -> ApiResult<User> {
         let sql = format!(
-            "INSERT INTO \"user\" ({}) VALUES ($1, $2, $3, $4, $5, $6) RETURNING {}",
+            "INSERT INTO \"user\" ({}) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {}",
             USER_COLUMNS, USER_COLUMNS
         );
         sqlx::query_as::<_, User>(&sql)
@@ -86,6 +87,7 @@ impl UserRepository for PgUserRepository {
             .bind(user.is_superuser)
             .bind(user.full_name)
             .bind(user.hashed_password)
+            .bind(user.security_stamp)
             .fetch_one(&self.pool)
             .await
             .map_err(db_err)
@@ -94,7 +96,7 @@ impl UserRepository for PgUserRepository {
     async fn update(&self, user: User) -> ApiResult<User> {
         let sql = format!(
             "UPDATE \"user\" SET email = $2, is_active = $3, is_superuser = $4, \
-             full_name = $5, hashed_password = $6 WHERE id = $1 RETURNING {}",
+             full_name = $5, hashed_password = $6, security_stamp = $7 WHERE id = $1 RETURNING {}",
             USER_COLUMNS
         );
         sqlx::query_as::<_, User>(&sql)
@@ -104,6 +106,7 @@ impl UserRepository for PgUserRepository {
             .bind(user.is_superuser)
             .bind(user.full_name)
             .bind(user.hashed_password)
+            .bind(user.security_stamp)
             .fetch_one(&self.pool)
             .await
             .map_err(db_err)

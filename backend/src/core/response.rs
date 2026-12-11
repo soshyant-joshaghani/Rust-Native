@@ -1,5 +1,5 @@
 //! The one shape of every JSON answer under the API prefix: `{ code, data, meta }`.
-//! The contract, exceptions included, is `docs/api-contract.md`.
+//! The contract, exceptions included, is `docs/frontend/api-contract.md`.
 //!
 //! A handler keeps returning its DTO: [`envelope`] wraps a success and
 //! [`ApiError`](crate::core::error::ApiError) renders a failure, so no route builds the envelope by hand.
@@ -48,6 +48,23 @@ pub fn code_for(status: StatusCode) -> &'static str {
         500.. => "INTERNAL_SERVER_ERROR",
         _ => "BAD_REQUEST",
     }
+}
+
+/// The statuses `code_for` names, so the specification can list the status-derived codes.
+const NAMED_STATUSES: [u16; 20] = [
+    400, 401, 402, 403, 404, 405, 406, 408, 409, 410, 413, 415, 422, 423, 429, 500, 501, 502, 503,
+    504,
+];
+
+/// Every status-derived code (`NOT_FOUND`, `TOO_MANY_REQUESTS`, ...), for the specification.
+pub fn status_codes() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = NAMED_STATUSES
+        .iter()
+        .filter_map(|s| StatusCode::from_u16(*s).ok())
+        .map(code_for)
+        .collect();
+    out.push(SUCCESS);
+    out
 }
 
 /// Facts about the answer rather than in it.
@@ -101,7 +118,7 @@ struct Bare;
 struct Enveloped;
 
 /// An answer that stays outside the envelope, because an outside standard dictates its body (the
-/// OAuth2 token response). Add its path to `core::openapi::BARE_PATHS` and to `docs/api-contract.md`.
+/// OAuth2 token response). Add its path to `core::openapi::BARE_PATHS` and to `docs/frontend/api-contract.md`.
 pub struct Raw<T>(pub T);
 
 impl<T: IntoResponse> IntoResponse for Raw<T> {
@@ -115,7 +132,10 @@ impl<T: IntoResponse> IntoResponse for Raw<T> {
 impl<T: OperationOutput> OperationOutput for Raw<T> {
     type Inner = T::Inner;
 
-    fn operation_response(ctx: &mut GenContext, operation: &mut Operation) -> Option<aide::openapi::Response> {
+    fn operation_response(
+        ctx: &mut GenContext,
+        operation: &mut Operation,
+    ) -> Option<aide::openapi::Response> {
         T::operation_response(ctx, operation)
     }
 
@@ -139,7 +159,11 @@ pub fn failure(
     meta.message = Some(message);
     meta.field = field;
     meta.details = details;
-    let body = ErrorEnvelope { code: code.to_string(), data: None, meta };
+    let body = ErrorEnvelope {
+        code: code.to_string(),
+        data: None,
+        meta,
+    };
     let mut response = (status, Json(body)).into_response();
     response.extensions_mut().insert(Enveloped);
     response
@@ -168,7 +192,10 @@ pub async fn envelope(request: Request, next: Next) -> Response {
 }
 
 fn content_type(headers: &HeaderMap) -> &str {
-    headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("")
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
 }
 
 /// The handler's JSON is already valid, so it is spliced in rather than parsed and written again.

@@ -55,7 +55,7 @@ fn title(snake: &str) -> String {
 }
 
 /// Summary, operation id and tag from the handler's path
-/// (`xerxes_backend::modules::<group>::<module>[::router]::<handler>`).
+/// (`rust_native::modules::<group>::<module>[::router]::<handler>`).
 pub fn describe_handler(type_name: &str) -> (String, String, String) {
     let parts: Vec<&str> = type_name.split("::").collect();
     let handler = parts.last().copied().unwrap_or("handler");
@@ -83,8 +83,41 @@ fn describe<H>(op: TransformOperation<'_>) -> TransformOperation<'_> {
     op.summary(&summary).id(&id).tag(&tag)
 }
 
+/// One business outcome of a route that a client may want to branch on, written next to the route
+/// (`post_with_errors(handler, &[ErrorDoc::new(429, auth::TOO_MANY_ATTEMPTS, "too many wrong passwords")])`)
+/// and published in the specification as `x-error-codes`, so `docs/frontend/api-endpoints.md`
+/// lists it. Status-derived codes (`NOT_FOUND`, `VALIDATION_FAILED`, ...) need no entry.
+#[derive(Debug, Clone, Copy)]
+pub struct ErrorDoc {
+    pub status: u16,
+    pub code: &'static str,
+    pub when: &'static str,
+}
+
+impl ErrorDoc {
+    pub const fn new(status: u16, code: &'static str, when: &'static str) -> Self {
+        ErrorDoc { status, code, when }
+    }
+}
+
+fn describe_with_errors<'a, H>(
+    op: TransformOperation<'a>,
+    errors: &'static [ErrorDoc],
+) -> TransformOperation<'a> {
+    let mut op = describe::<H>(op);
+    let declared: Vec<serde_json::Value> = errors
+        .iter()
+        .map(|e| serde_json::json!({ "status": e.status, "code": e.code, "when": e.when }))
+        .collect();
+    op.inner_mut().extensions.insert(
+        "x-error-codes".to_string(),
+        serde_json::Value::Array(declared),
+    );
+    op
+}
+
 macro_rules! documented_method {
-    ($name:ident, $with:ident) => {
+    ($name:ident, $name_errors:ident, $with:ident) => {
         /// The handler, documented from its types, name and module.
         pub fn $name<H, I, O, T>(handler: H) -> ApiMethodRouter<AppState>
         where
@@ -95,14 +128,28 @@ macro_rules! documented_method {
         {
             routing::$with(handler, describe::<H>)
         }
+
+        /// Like the plain one, and the route's business error codes go into the specification.
+        pub fn $name_errors<H, I, O, T>(
+            handler: H,
+            errors: &'static [ErrorDoc],
+        ) -> ApiMethodRouter<AppState>
+        where
+            H: Handler<T, AppState> + OperationHandler<I, O>,
+            I: OperationInput,
+            O: OperationOutput,
+            T: 'static,
+        {
+            routing::$with(handler, move |op| describe_with_errors::<H>(op, errors))
+        }
     };
 }
 
-documented_method!(get, get_with);
-documented_method!(post, post_with);
-documented_method!(put, put_with);
-documented_method!(patch, patch_with);
-documented_method!(delete, delete_with);
+documented_method!(get, get_with_errors, get_with);
+documented_method!(post, post_with_errors, post_with);
+documented_method!(put, put_with_errors, put_with);
+documented_method!(patch, patch_with_errors, patch_with);
+documented_method!(delete, delete_with_errors, delete_with);
 
 // Several methods on one path: `get(read_users).merge(post(create_user))`.
 

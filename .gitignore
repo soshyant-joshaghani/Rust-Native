@@ -20,3 +20,5 @@ frontend/web/build/
 __ctrl__/.run/
 __ctrl__/logs/
 backend/target/
+# Written by `api types` (the OpenAPI document, an intermediate).
+__temp__/

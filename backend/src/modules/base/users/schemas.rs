@@ -1,7 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-use crate::core::error::{check_email, check_len, ApiResult};
+use crate::core::error::ApiResult;
+use crate::core::validation::{check_email, check_len, check_person_name};
 
 /// Database row for table `"user"`.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -12,6 +13,9 @@ pub struct User {
     pub is_superuser: bool,
     pub full_name: Option<String>,
     pub hashed_password: String,
+    /// Replaced when the password changes or the account is deactivated; every access token carries
+    /// the value it was issued with, so replacing it signs the user out everywhere.
+    pub security_stamp: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -67,7 +71,7 @@ impl UserCreate {
         check_email("email", &self.email)?;
         check_len("password", &self.password, 8, 128)?;
         if let Some(name) = &self.full_name {
-            check_len("full_name", name, 0, 255)?;
+            check_person_name("full_name", name)?;
         }
         Ok(())
     }
@@ -105,7 +109,7 @@ impl UserUpdate {
             check_len("password", password, 8, 128)?;
         }
         if let Some(Some(name)) = &self.full_name {
-            check_len("full_name", name, 0, 255)?;
+            check_person_name("full_name", name)?;
         }
         Ok(())
     }

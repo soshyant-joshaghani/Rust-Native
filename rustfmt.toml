@@ -1,0 +1,4 @@
+# One style for backend/ and tests/backend. `cargo fmt --check` is a CI gate (.gitlab-ci.yml).
+edition = "2021"
+max_width = 100
+newline_style = "Unix"

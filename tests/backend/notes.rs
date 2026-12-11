@@ -15,7 +15,11 @@ fn note_url(id: &str) -> String {
 
 async fn create_note(app: &TestApp, token: &str, title: &str, content: &str) -> Value {
     let reply = app
-        .post(NOTES, Some(token), json!({"title": title, "content": content}))
+        .post(
+            NOTES,
+            Some(token),
+            json!({"title": title, "content": content}),
+        )
         .await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
     reply.body
@@ -44,8 +48,14 @@ async fn notes_require_authentication() {
     assert_eq!(created.status, StatusCode::UNAUTHORIZED);
     assert_eq!(created.detail(), "Not authenticated");
     let id = Uuid::new_v4().to_string();
-    assert_eq!(app.get(&note_url(&id), None).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(app.delete(&note_url(&id), None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        app.get(&note_url(&id), None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.delete(&note_url(&id), None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     let bad = app.get(NOTES, Some("garbage")).await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
     assert_eq!(bad.detail(), "Could not validate credentials");
@@ -65,7 +75,9 @@ async fn create_note_trims_and_returns_201() {
     assert!(note["created_at"].as_str().unwrap().ends_with('Z'));
     assert!(note["updated_at"].as_str().unwrap().ends_with('Z'));
 
-    let default_content = app.post(NOTES, Some(&token), json!({"title": "Only title"})).await;
+    let default_content = app
+        .post(NOTES, Some(&token), json!({"title": "Only title"}))
+        .await;
     assert_eq!(default_content.status, StatusCode::CREATED);
     assert_eq!(default_content.body["content"], "");
 }
@@ -89,17 +101,27 @@ async fn create_note_validation_errors_are_422_strings() {
     assert!(!missing.detail().is_empty());
 
     let long_title = "t".repeat(256);
-    let too_long = app.post(NOTES, Some(&token), json!({"title": long_title})).await;
+    let too_long = app
+        .post(NOTES, Some(&token), json!({"title": long_title}))
+        .await;
     assert_eq!(too_long.status, StatusCode::UNPROCESSABLE_ENTITY);
 
     let long_content = "c".repeat(10001);
     let content_long = app
-        .post(NOTES, Some(&token), json!({"title": "ok", "content": long_content}))
+        .post(
+            NOTES,
+            Some(&token),
+            json!({"title": "ok", "content": long_content}),
+        )
         .await;
     assert_eq!(content_long.status, StatusCode::UNPROCESSABLE_ENTITY);
 
     let edge = app
-        .post(NOTES, Some(&token), json!({"title": "t".repeat(255), "content": "c".repeat(10000)}))
+        .post(
+            NOTES,
+            Some(&token),
+            json!({"title": "t".repeat(255), "content": "c".repeat(10000)}),
+        )
         .await;
     assert_eq!(edge.status, StatusCode::CREATED);
 
@@ -142,13 +164,18 @@ async fn owner_isolation_403_and_404() {
     let url = note_url(&id_of(&note));
 
     // Even with a warm cache, another owner never sees the note.
-    assert_eq!(app.get(&url, Some(&alice_token)).await.status, StatusCode::OK);
+    assert_eq!(
+        app.get(&url, Some(&alice_token)).await.status,
+        StatusCode::OK
+    );
 
     let read = app.get(&url, Some(&bob_token)).await;
     assert_eq!(read.status, StatusCode::FORBIDDEN);
     assert_eq!(read.detail(), "Not allowed to access this note");
 
-    let update = app.patch(&url, Some(&bob_token), json!({"title": "hacked"})).await;
+    let update = app
+        .patch(&url, Some(&bob_token), json!({"title": "hacked"}))
+        .await;
     assert_eq!(update.status, StatusCode::FORBIDDEN);
     assert_eq!(update.detail(), "Not allowed to access this note");
 
@@ -162,7 +189,8 @@ async fn owner_isolation_403_and_404() {
     let ghost = note_url(&Uuid::new_v4().to_string());
     for reply in [
         app.get(&ghost, Some(&bob_token)).await,
-        app.patch(&ghost, Some(&bob_token), json!({"title": "x"})).await,
+        app.patch(&ghost, Some(&bob_token), json!({"title": "x"}))
+            .await,
         app.delete(&ghost, Some(&bob_token)).await,
     ] {
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
@@ -182,14 +210,20 @@ async fn update_note_trims_and_validates() {
     let url = note_url(&id_of(&note));
 
     let updated = app
-        .patch(&url, Some(&token), json!({"title": "  New  ", "content": " fresh "}))
+        .patch(
+            &url,
+            Some(&token),
+            json!({"title": "  New  ", "content": " fresh "}),
+        )
         .await;
     assert_eq!(updated.status, StatusCode::OK);
     assert_eq!(updated.body["title"], "New");
     assert_eq!(updated.body["content"], "fresh");
     assert_eq!(updated.body["created_at"], note["created_at"]);
 
-    let only_content = app.patch(&url, Some(&token), json!({"content": "again"})).await;
+    let only_content = app
+        .patch(&url, Some(&token), json!({"content": "again"}))
+        .await;
     assert_eq!(only_content.body["title"], "New");
     assert_eq!(only_content.body["content"], "again");
 
@@ -217,7 +251,10 @@ async fn delete_note_returns_204_then_404() {
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     assert!(deleted.text.is_empty());
 
-    assert_eq!(app.get(&url, Some(&token)).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.get(&url, Some(&token)).await.status,
+        StatusCode::NOT_FOUND
+    );
     let listed = app.get(NOTES, Some(&token)).await;
     assert!(listed.body.as_array().unwrap().is_empty());
 }
@@ -237,7 +274,11 @@ async fn create_sets_note_key_and_clears_list_key() {
     let note = create_note(&app, &token, "cached", "").await;
     let id = Uuid::parse_str(&id_of(&note)).unwrap();
 
-    assert_eq!(app.cache.ttl_of(&list_key(alice.id)), None, "list key invalidated");
+    assert_eq!(
+        app.cache.ttl_of(&list_key(alice.id)),
+        None,
+        "list key invalidated"
+    );
     assert_eq!(app.cache.ttl_of(&note_key(alice.id, id)), Some(300));
     let stored = app.cache.get(&note_key(alice.id, id)).await.unwrap();
     let cached: Value = serde_json::from_str(&stored).unwrap();
@@ -273,7 +314,8 @@ async fn get_reads_through_the_cache() {
 
     let mut fake = note.clone();
     fake["title"] = json!("from cache");
-    app.cache.put_raw(&note_key(alice.id, id), &fake.to_string());
+    app.cache
+        .put_raw(&note_key(alice.id, id), &fake.to_string());
 
     let reply = app.get(&note_url(&id.to_string()), Some(&token)).await;
     assert_eq!(reply.body["title"], "from cache");
@@ -299,10 +341,15 @@ async fn update_bypasses_cache_and_overwrites_keys() {
     let mut stale = note.clone();
     stale["title"] = json!("stale");
     stale["content"] = json!("stale content");
-    app.cache.put_raw(&note_key(alice.id, id), &stale.to_string());
+    app.cache
+        .put_raw(&note_key(alice.id, id), &stale.to_string());
 
     let reply = app
-        .patch(&note_url(&id.to_string()), Some(&token), json!({"content": "fresh"}))
+        .patch(
+            &note_url(&id.to_string()),
+            Some(&token),
+            json!({"content": "fresh"}),
+        )
         .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.body["title"], "real title");
@@ -326,7 +373,11 @@ async fn delete_bypasses_cache_and_clears_keys() {
 
     let deleted = app.delete(&note_url(&id.to_string()), Some(&token)).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
-    assert!(app.cache.keys().is_empty(), "keys left: {:?}", app.cache.keys());
+    assert!(
+        app.cache.keys().is_empty(),
+        "keys left: {:?}",
+        app.cache.keys()
+    );
 }
 
 #[tokio::test]
@@ -355,9 +406,22 @@ async fn crud_still_works_when_redis_is_down() {
     let note = create_note(&app, &token, "no cache", "x").await;
     let url = note_url(&id_of(&note));
     assert_eq!(app.get(&url, Some(&token)).await.status, StatusCode::OK);
-    assert_eq!(app.get(NOTES, Some(&token)).await.body.as_array().unwrap().len(), 1);
-    let updated = app.patch(&url, Some(&token), json!({"title": "still fine"})).await;
+    assert_eq!(
+        app.get(NOTES, Some(&token))
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let updated = app
+        .patch(&url, Some(&token), json!({"title": "still fine"}))
+        .await;
     assert_eq!(updated.body["title"], "still fine");
-    assert_eq!(app.delete(&url, Some(&token)).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        app.delete(&url, Some(&token)).await.status,
+        StatusCode::NO_CONTENT
+    );
     assert!(app.cache.keys().is_empty());
 }

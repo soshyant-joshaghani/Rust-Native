@@ -37,6 +37,10 @@ impl aide::operation::OperationOutput for ApiError {
 ///
 /// A code is optional: without one the status gives it (`NOT_FOUND`). Name one, from the module's
 /// `codes.rs`, when a client should be able to tell this failure from its neighbours.
+///
+/// Every constructor (`bad_request`, `forbidden`, `not_found`, `conflict`, `invalid`,
+/// `too_many_requests`, ...) takes just the message and returns the same builder, so the optional
+/// parts are the same chain everywhere: `.with_code(..)`, `.with_field(..)`, `.with_details(..)`.
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -45,6 +49,8 @@ pub struct ApiError {
     pub code: Option<&'static str>,
     pub field: Option<String>,
     pub details: Option<Value>,
+    /// Seconds for the `Retry-After` header (`429`).
+    pub retry_after: Option<u64>,
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -58,6 +64,7 @@ impl ApiError {
             code: None,
             field: None,
             details: None,
+            retry_after: None,
         }
     }
 
@@ -91,8 +98,14 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, detail)
     }
 
+    /// `422`: the input is well formed but not acceptable. Name the field with [`ApiError::with_field`].
     pub fn validation(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, detail)
+    }
+
+    /// Alias of [`ApiError::validation`], named like the other constructors.
+    pub fn invalid(detail: impl Into<String>) -> Self {
+        Self::validation(detail)
     }
 
     pub fn too_many_requests(detail: impl Into<String>) -> Self {
@@ -107,6 +120,12 @@ impl ApiError {
     pub fn internal<E: fmt::Display>(err: E) -> Self {
         tracing::error!("internal error: {}", err);
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+
+    /// How long a `429` asks the client to wait (`Retry-After`, in seconds).
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
     }
 
     /// A business code the client can branch on.
@@ -149,6 +168,10 @@ impl IntoResponse for ApiError {
             out.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
+        if let Some(seconds) = self.retry_after {
+            out.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         out
     }
 }
@@ -174,46 +197,4 @@ pub fn parse_query<T: DeserializeOwned>(raw: &Option<String>) -> ApiResult<T> {
 
 pub fn parse_uuid(raw: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(raw).map_err(|_| ApiError::validation(format!("Invalid UUID: {}", raw)))
-}
-
-/// Length check in characters, like pydantic `min_length` / `max_length`.
-pub fn check_len(field: &str, value: &str, min: usize, max: usize) -> ApiResult<()> {
-    let len = value.chars().count();
-    if len < min {
-        return Err(ApiError::validation(format!(
-            "{}: must have at least {} character(s)",
-            field, min
-        ))
-        .with_field(field));
-    }
-    if len > max {
-        return Err(ApiError::validation(format!(
-            "{}: must have at most {} characters",
-            field, max
-        ))
-        .with_field(field));
-    }
-    Ok(())
-}
-
-/// Light e-mail shape check (`a@b`, no whitespace) plus the 255 char limit.
-pub fn check_email(field: &str, value: &str) -> ApiResult<()> {
-    check_len(field, value, 3, 255)?;
-    let ok = match value.split_once('@') {
-        Some((local, domain)) => {
-            !local.is_empty()
-                && !domain.is_empty()
-                && !domain.contains('@')
-                && !value.chars().any(|c| c.is_whitespace())
-        }
-        None => false,
-    };
-    if !ok {
-        return Err(ApiError::validation(format!(
-            "{}: value is not a valid email address",
-            field
-        ))
-        .with_field(field));
-    }
-    Ok(())
 }

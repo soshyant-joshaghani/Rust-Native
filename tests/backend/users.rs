@@ -48,7 +48,10 @@ async fn list_users_requires_superuser() {
 
     let forbidden = app.get(ADMIN_LIST, Some(&app.token_for(&regular))).await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
-    assert_eq!(forbidden.detail(), "The user doesn't have enough privileges");
+    assert_eq!(
+        forbidden.detail(),
+        "The user doesn't have enough privileges"
+    );
 
     let ok = app.get(ADMIN_LIST, Some(&app.token_for(&admin))).await;
     assert_eq!(ok.status, StatusCode::OK);
@@ -111,7 +114,12 @@ async fn create_user_as_superuser() {
     assert_eq!(reply.body["full_name"], "New One");
     assert!(reply.body.get("hashed_password").is_none());
 
-    let stored = app.users.get_by_email("new@example.com").await.unwrap().unwrap();
+    let stored = app
+        .users
+        .get_by_email("new@example.com")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(stored.hashed_password.starts_with("$2b$"));
 
     let login = app.login("new@example.com", "longenough1").await;
@@ -175,15 +183,21 @@ async fn read_user_self_or_superuser() {
     let bob = app.add_regular("bob@example.com").await;
     let carol = app.add_regular("carol@example.com").await;
 
-    let own = app.get(&user_url(&bob.id), Some(&app.token_for(&bob))).await;
+    let own = app
+        .get(&user_url(&bob.id), Some(&app.token_for(&bob)))
+        .await;
     assert_eq!(own.status, StatusCode::OK);
     assert_eq!(own.body["email"], "bob@example.com");
 
-    let other = app.get(&user_url(&carol.id), Some(&app.token_for(&bob))).await;
+    let other = app
+        .get(&user_url(&carol.id), Some(&app.token_for(&bob)))
+        .await;
     assert_eq!(other.status, StatusCode::FORBIDDEN);
     assert_eq!(other.detail(), "The user doesn't have enough privileges");
 
-    let as_admin = app.get(&user_url(&carol.id), Some(&app.token_for(&admin))).await;
+    let as_admin = app
+        .get(&user_url(&carol.id), Some(&app.token_for(&admin)))
+        .await;
     assert_eq!(as_admin.status, StatusCode::OK);
     assert_eq!(as_admin.body["email"], "carol@example.com");
 
@@ -194,7 +208,10 @@ async fn read_user_self_or_superuser() {
     assert_eq!(unknown.detail(), "User not found");
 
     let bad_id = app
-        .get("/api/v1/base/users/not-a-uuid/admin", Some(&app.token_for(&admin)))
+        .get(
+            "/api/v1/base/users/not-a-uuid/admin",
+            Some(&app.token_for(&admin)),
+        )
         .await;
     assert_eq!(bad_id.status, StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -222,17 +239,39 @@ async fn update_user_changes_only_sent_fields_and_rehashes_password() {
     assert_eq!(reply.body["email"], "bob@example.com");
     assert_eq!(reply.body["is_active"], true);
 
-    let old_hash = app.users.get_by_id(bob.id).await.unwrap().unwrap().hashed_password;
-    assert_eq!(old_hash, bob.hashed_password, "hash untouched without password");
+    let old_hash = app
+        .users
+        .get_by_id(bob.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .hashed_password;
+    assert_eq!(
+        old_hash, bob.hashed_password,
+        "hash untouched without password"
+    );
 
     let reply = app
-        .patch(&user_url(&bob.id), Some(&token), json!({"password": "brand-new-pass"}))
+        .patch(
+            &user_url(&bob.id),
+            Some(&token),
+            json!({"password": "brand-new-pass"}),
+        )
         .await;
     assert_eq!(reply.status, StatusCode::OK);
-    let new_hash = app.users.get_by_id(bob.id).await.unwrap().unwrap().hashed_password;
+    let new_hash = app
+        .users
+        .get_by_id(bob.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .hashed_password;
     assert_ne!(new_hash, old_hash);
     assert!(new_hash.starts_with("$2b$"));
-    assert_eq!(app.login("bob@example.com", "brand-new-pass").await.status, StatusCode::OK);
+    assert_eq!(
+        app.login("bob@example.com", "brand-new-pass").await.status,
+        StatusCode::OK
+    );
     assert_eq!(
         app.login("bob@example.com", PASSWORD).await.status,
         StatusCode::BAD_REQUEST
@@ -273,7 +312,11 @@ async fn update_user_errors() {
     assert_eq!(same_email.status, StatusCode::OK);
 
     let unknown = app
-        .patch(&user_url(&Uuid::new_v4()), Some(&token), json!({"full_name": "x"}))
+        .patch(
+            &user_url(&Uuid::new_v4()),
+            Some(&token),
+            json!({"full_name": "x"}),
+        )
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(
@@ -291,7 +334,11 @@ async fn update_user_errors() {
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
 
     let invalid = app
-        .patch(&user_url(&bob.id), Some(&token), json!({"password": "short"}))
+        .patch(
+            &user_url(&bob.id),
+            Some(&token),
+            json!({"password": "short"}),
+        )
         .await;
     assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
@@ -315,7 +362,9 @@ async fn delete_user_removes_notes_first() {
         .unwrap();
     assert_eq!(app.notes.len(), 1);
 
-    let reply = app.delete(&user_url(&bob.id), Some(&app.token_for(&admin))).await;
+    let reply = app
+        .delete(&user_url(&bob.id), Some(&app.token_for(&admin)))
+        .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.body["message"], "User deleted successfully");
     assert!(app.users.get_by_id(bob.id).await.unwrap().is_none());
@@ -331,16 +380,24 @@ async fn delete_user_guards() {
 
     let own = app.delete(&user_url(&admin.id), Some(&token)).await;
     assert_eq!(own.status, StatusCode::FORBIDDEN);
-    assert_eq!(own.detail(), "Super users are not allowed to delete themselves");
+    assert_eq!(
+        own.detail(),
+        "Super users are not allowed to delete themselves"
+    );
     assert!(app.users.get_by_id(admin.id).await.unwrap().is_some());
 
     let unknown = app.delete(&user_url(&Uuid::new_v4()), Some(&token)).await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown.detail(), "User not found");
 
-    let forbidden = app.delete(&user_url(&admin.id), Some(&app.token_for(&bob))).await;
+    let forbidden = app
+        .delete(&user_url(&admin.id), Some(&app.token_for(&bob)))
+        .await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
-    assert_eq!(forbidden.detail(), "The user doesn't have enough privileges");
+    assert_eq!(
+        forbidden.detail(),
+        "The user doesn't have enough privileges"
+    );
 
     let anonymous = app.delete(&user_url(&bob.id), None).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);

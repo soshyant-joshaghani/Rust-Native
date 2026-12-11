@@ -37,6 +37,13 @@ x-prod-app-config: &prod-app-config
   BACKEND_CORS_ORIGINS: https://${DOMAIN},https://api.${DOMAIN}
   # /docs, /sdoc and the OpenAPI document are hidden in production unless this is true.
   EXPOSE_API_DOCS: ${EXPOSE_API_DOCS:-false}
+  # Traefik is the one proxy in front of the API; set 2 when a CDN sits in front of Traefik.
+  TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+  LOGIN_MAX_FAILURES_PER_IDENTITY: ${LOGIN_MAX_FAILURES_PER_IDENTITY:-5}
+  LOGIN_MAX_FAILURES_PER_IP: ${LOGIN_MAX_FAILURES_PER_IP:-20}
+  LOGIN_FAILURE_WINDOW_SECONDS: ${LOGIN_FAILURE_WINDOW_SECONDS:-900}
+  # Disposable environments only: the database name that may be wiped when a migration file changed.
+  DB_RESET_ON_MIGRATION_CHANGE: ${DB_RESET_ON_MIGRATION_CHANGE:-}
   SECRET_KEY: ${SECRET_KEY?Variable not set}
   FIRST_SUPERUSER: ${FIRST_SUPERUSER?Variable not set}
   FIRST_SUPERUSER_PASSWORD: ${FIRST_SUPERUSER_PASSWORD?Variable not set}

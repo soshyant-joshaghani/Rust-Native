@@ -7,9 +7,10 @@ use std::sync::Arc;
 use chrono::{DateTime, SubsecRound, Utc};
 use uuid::Uuid;
 
-use crate::core::cache::Cache;
-use crate::core::error::{check_len, ApiError, ApiResult};
+use crate::core::cache::{get_json, Cache};
+use crate::core::error::{ApiError, ApiResult};
 use crate::core::state::AppState;
+use crate::core::validation::check_len;
 use crate::modules::apps::sample::repository::NoteRepository;
 use crate::modules::apps::sample::schemas::{Note, NoteCreate, NotePublic, NoteUpdate};
 use crate::modules::base::users::schemas::User;
@@ -76,10 +77,8 @@ impl NoteService {
 
     pub async fn list(&self, user: &User) -> ApiResult<Vec<NotePublic>> {
         let key = list_key(user.id);
-        if let Some(raw) = self.cache.get(&key).await {
-            if let Ok(cached) = serde_json::from_str::<Vec<NotePublic>>(&raw) {
-                return Ok(cached);
-            }
+        if let Some(cached) = get_json::<Vec<NotePublic>>(self.cache.as_ref(), &key).await {
+            return Ok(cached);
         }
         let rows = self.notes.list_by_owner(user.id).await?;
         let out: Vec<NotePublic> = rows.iter().map(NotePublic::from).collect();
@@ -109,20 +108,19 @@ impl NoteService {
         let public = NotePublic::from(&saved);
         self.invalidate_lists(user.id).await;
         if let Ok(json) = serde_json::to_string(&public) {
-            self.cache_put(&note_key(user.id, saved.id), json, TTL_NOTE).await;
+            self.cache_put(&note_key(user.id, saved.id), json, TTL_NOTE)
+                .await;
         }
         Ok(public)
     }
 
     pub async fn get(&self, user: &User, note_id: Uuid) -> ApiResult<NotePublic> {
         let key = note_key(user.id, note_id);
-        if let Some(raw) = self.cache.get(&key).await {
-            if let Ok(cached) = serde_json::from_str::<NotePublic>(&raw) {
-                if cached.owner_id != user.id {
-                    return Err(not_allowed());
-                }
-                return Ok(cached);
+        if let Some(cached) = get_json::<NotePublic>(self.cache.as_ref(), &key).await {
+            if cached.owner_id != user.id {
+                return Err(not_allowed());
             }
+            return Ok(cached);
         }
         let note = self.load_owned(user, note_id).await?;
         let public = NotePublic::from(&note);
@@ -165,7 +163,8 @@ impl NoteService {
         let public = NotePublic::from(&note);
         self.invalidate_lists(user.id).await;
         if let Ok(json) = serde_json::to_string(&public) {
-            self.cache_put(&note_key(user.id, note_id), json, TTL_NOTE).await;
+            self.cache_put(&note_key(user.id, note_id), json, TTL_NOTE)
+                .await;
         }
         Ok(public)
     }

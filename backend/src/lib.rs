@@ -51,21 +51,33 @@ fn cors_layer(settings: &Settings) -> CorsLayer {
         .expose_headers([request_id::HEADER])
 }
 
+/// Every route, documented from its handler (core::api); the spec is never hand-written.
+fn api_routes(settings: &Settings) -> ApiRouter<AppState> {
+    ApiRouter::new()
+        .merge(modules::system::router::router(settings))
+        .merge(modules::base::router())
+        .merge(modules::apps::router())
+}
+
+/// The OpenAPI document of the routes these settings expose. It needs no database, Redis or
+/// socket: `api --openapi <file>` writes it for `__ctrl__ api types`.
+pub fn openapi_document(settings: &Settings) -> serde_json::Value {
+    let (_, doc) = crate::core::openapi::finish(api_routes(settings), settings);
+    (*doc).clone()
+}
+
 /// Build the full application router from a prepared [`AppState`].
 pub fn build_router(state: AppState) -> Router {
     let settings = state.config.clone();
-
-    // Every route is documented from its handler (core::api); the spec is never hand-written.
-    let api: ApiRouter<AppState> = ApiRouter::new()
-        .merge(modules::system::router::router(&settings))
-        .merge(modules::base::router())
-        .merge(modules::apps::router());
-    let (api, doc) = crate::core::openapi::finish(api, &settings);
+    let (api, doc) = crate::core::openapi::finish(api_routes(&settings), &settings);
 
     let prefix = settings.api_v1_str.clone();
     let app: Router<AppState> = Router::new()
         // Everything under the prefix answers in the envelope (core::response).
-        .nest(&prefix, api.layer(axum::middleware::from_fn(response::envelope)))
+        .nest(
+            &prefix,
+            api.layer(axum::middleware::from_fn(response::envelope)),
+        )
         .merge(crate::core::openapi::router::<AppState>(&settings, doc))
         .fallback(not_found);
 
@@ -73,7 +85,11 @@ pub fn build_router(state: AppState) -> Router {
     // Quiet it with `RUST_LOG=info,tower_http=warn`.
     let access_log = TraceLayer::new_for_http()
         .make_span_with(request_span)
-        .on_response(DefaultOnResponse::new().level(Level::INFO).latency_unit(LatencyUnit::Millis));
+        .on_response(
+            DefaultOnResponse::new()
+                .level(Level::INFO)
+                .latency_unit(LatencyUnit::Millis),
+        );
 
     // The last layer added runs first: the request id exists before anything can log or answer.
     app.layer(CatchPanicLayer::custom(on_panic))
@@ -85,7 +101,9 @@ pub fn build_router(state: AppState) -> Router {
 
 /// The query string is left out of the log, because it can carry a token.
 fn request_span(request: &Request) -> Span {
-    let id = request_id::current().map(|id| id.to_string()).unwrap_or_default();
+    let id = request_id::current()
+        .map(|id| id.to_string())
+        .unwrap_or_default();
     tracing::info_span!(
         "request",
         request_id = %id,

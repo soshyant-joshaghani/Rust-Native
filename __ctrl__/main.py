@@ -38,6 +38,7 @@ from lib.ssh import (
     save_results_json,
     with_retries,
 )
+from utils.api.cli import build_api_subparser
 from utils.app.cli import build_app_subparser
 from utils.cleanup.cli import build_cleanup_subparser
 from utils.dev.cli import build_dev_subparser, cmd_setup_local
@@ -412,6 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
     build_test_subparser(sub)
     build_prod_subparser(sub)
     build_app_subparser(sub)
+    build_api_subparser(sub)
     build_native_subparser(sub)
     build_seed_subparser(sub)
     return parser

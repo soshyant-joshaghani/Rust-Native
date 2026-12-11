@@ -1,6 +1,7 @@
 //! Soft-degrading cache. When Redis is unreachable every call is a no-op.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,9 @@ struct PoolInner {
     last_failure: Option<Instant>,
 }
 
-/// Lazily connected, shared Redis connection (used by the cache and the job queue).
+/// Lazily connected, shared Redis connection (used by the cache, the rate limiter, the job queue's
+/// producer side and the readiness check). Never used for a blocking command: the worker's
+/// consumer has a connection of its own.
 pub struct RedisPool {
     client: redis::Client,
     inner: tokio::sync::Mutex<PoolInner>,
@@ -75,33 +78,66 @@ impl RedisPool {
 
 pub struct RedisCache {
     pool: std::sync::Arc<RedisPool>,
+    /// True between the first failure and the next success, so each is logged once, not per call.
+    unavailable: AtomicBool,
 }
 
 impl RedisCache {
     pub fn new(pool: std::sync::Arc<RedisPool>) -> Self {
-        RedisCache { pool }
+        RedisCache {
+            pool,
+            unavailable: AtomicBool::new(false),
+        }
+    }
+
+    fn failed(&self, what: &str, err: &str) {
+        if !self.unavailable.swap(true, Ordering::Relaxed) {
+            tracing::warn!("cache unavailable ({what}: {err}); requests go on without it");
+        }
+    }
+
+    fn worked(&self) {
+        if self.unavailable.swap(false, Ordering::Relaxed) {
+            tracing::info!("cache available again");
+        }
+    }
+
+    async fn connection(&self, what: &str) -> Option<ConnectionManager> {
+        match self.pool.connection().await {
+            Ok(conn) => Some(conn),
+            Err(err) => {
+                self.failed(what, &err);
+                None
+            }
+        }
+    }
+
+    fn settle<T>(&self, what: &str, result: redis::RedisResult<T>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.worked();
+                Some(value)
+            }
+            Err(err) => {
+                self.failed(what, &err.to_string());
+                None
+            }
+        }
     }
 }
 
 #[async_trait]
 impl Cache for RedisCache {
     async fn get(&self, key: &str) -> Option<String> {
-        let mut conn = self.pool.connection().await.ok()?;
+        let mut conn = self.connection("get").await?;
         let result: redis::RedisResult<Option<String>> =
             redis::cmd("GET").arg(key).query_async(&mut conn).await;
-        match result {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::debug!("cache get failed: {}", err);
-                None
-            }
-        }
+        self.settle("get", result).flatten()
     }
 
     async fn set(&self, key: &str, value: &str, ttl_secs: u64) {
-        let mut conn = match self.pool.connection().await {
-            Ok(c) => c,
-            Err(_) => return,
+        let Some(mut conn) = self.connection("set").await else {
+            return;
         };
         let result: redis::RedisResult<()> = redis::cmd("SET")
             .arg(key)
@@ -110,20 +146,30 @@ impl Cache for RedisCache {
             .arg(ttl_secs)
             .query_async(&mut conn)
             .await;
-        if let Err(err) = result {
-            tracing::debug!("cache set failed: {}", err);
-        }
+        self.settle("set", result);
     }
 
     async fn delete(&self, key: &str) {
-        let mut conn = match self.pool.connection().await {
-            Ok(c) => c,
-            Err(_) => return,
+        let Some(mut conn) = self.connection("delete").await else {
+            return;
         };
         let result: redis::RedisResult<()> =
             redis::cmd("DEL").arg(key).query_async(&mut conn).await;
-        if let Err(err) = result {
-            tracing::debug!("cache delete failed: {}", err);
+        self.settle("delete", result);
+    }
+}
+
+/// A cached JSON value, or `None` for a miss. A value that does not parse as `T` (an older shape
+/// of the same key, a half-written entry) is a miss too: it is logged, deleted so it is not
+/// parsed again, and the caller goes to the database as it would for any miss.
+pub async fn get_json<T: serde::de::DeserializeOwned>(cache: &dyn Cache, key: &str) -> Option<T> {
+    let raw = cache.get(key).await?;
+    match serde_json::from_str::<T>(&raw) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            tracing::warn!("cache entry {key} does not parse ({err}); treating it as a miss");
+            cache.delete(key).await;
+            None
         }
     }
 }

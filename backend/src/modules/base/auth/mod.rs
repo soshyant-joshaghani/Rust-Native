@@ -2,6 +2,7 @@
 
 pub mod codes;
 pub mod router;
+pub mod throttle;
 
 use axum::http::{header, HeaderMap};
 use serde::Serialize;
@@ -39,15 +40,15 @@ fn bearer_token(headers: &HeaderMap) -> ApiResult<String> {
 
 /// Resolve the caller from the bearer token.
 ///
-/// Missing header `401 Not authenticated`; bad/expired token or unknown user
-/// `401 Could not validate credentials`; inactive user `400 Inactive user`.
+/// Missing header `401 Not authenticated`; bad/expired token, unknown user or a token whose security
+/// stamp no longer matches `401 Could not validate credentials`; inactive user `400 Inactive user`.
 pub async fn current_user(state: &AppState, headers: &HeaderMap) -> ApiResult<User> {
     let token = bearer_token(headers)?;
-    let subject = match security::decode_access_token(&token, &state.config.secret_key) {
-        Ok(sub) => sub,
+    let identity = match security::decode_access_token(&token, &state.config.secret_key) {
+        Ok(identity) => identity,
         Err(_) => return Err(ApiError::invalid_credentials()),
     };
-    let id = match uuid::Uuid::parse_str(&subject) {
+    let id = match uuid::Uuid::parse_str(&identity.subject) {
         Ok(id) => id,
         Err(_) => return Err(ApiError::invalid_credentials()),
     };
@@ -55,6 +56,10 @@ pub async fn current_user(state: &AppState, headers: &HeaderMap) -> ApiResult<Us
         Some(user) => user,
         None => return Err(ApiError::invalid_credentials()),
     };
+    // The stamp changes with the password and with deactivation: a token from before is dead.
+    if user.security_stamp != identity.stamp {
+        return Err(ApiError::invalid_credentials());
+    }
     if !user.is_active {
         return Err(ApiError::bad_request("Inactive user").with_code(codes::INACTIVE_USER));
     }

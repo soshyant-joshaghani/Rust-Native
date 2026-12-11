@@ -10,6 +10,8 @@ __ctrl__\rust-native-ctrl.bat <command>
 | `dev run all` | Infra, API, worker, Vite |
 | `dev stop all` | Stop host apps and compose |
 | `test all` | Backend and frontend tests |
+| `api types` | Regenerate `docs/frontend/api-endpoints.md` (and `frontend/web/src/lib/api/schema.ts` when the Svelte site is installed), no database needed |
+| `api spec [--out PATH]` | Only write the OpenAPI document |
 | `app create <name>` | Module stub (backend and frontend) |
 | `prod start` / `prod stop` | Production compose |
 | `logs` | Host and production logs |

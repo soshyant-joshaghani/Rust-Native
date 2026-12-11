@@ -5,13 +5,13 @@ use uuid::Uuid;
 use crate::core::error::{ApiError, ApiResult};
 use crate::core::security;
 use crate::core::state::AppState;
+use crate::core::validation::person_name;
 use crate::modules::apps::sample::repository::NoteRepository;
 use crate::modules::base::auth::codes as auth_codes;
+use crate::modules::base::auth::throttle::LoginThrottle;
 use crate::modules::base::users::codes;
 use crate::modules::base::users::repository::UserRepository;
-use crate::modules::base::users::schemas::{
-    User, UserCreate, UserPublic, UserUpdate, UsersPublic,
-};
+use crate::modules::base::users::schemas::{User, UserCreate, UserPublic, UserUpdate, UsersPublic};
 
 const DUPLICATE_EMAIL: &str = "The user with this email already exists in the system.";
 
@@ -20,10 +20,19 @@ fn bad_credentials() -> ApiError {
     ApiError::bad_request("Incorrect email or password").with_code(auth_codes::BAD_CREDENTIALS)
 }
 
+/// The stored form of a name: trimmed, and blank means none.
+fn person_name_of(name: Option<String>) -> ApiResult<Option<String>> {
+    match name {
+        Some(name) => person_name("full_name", &name),
+        None => Ok(None),
+    }
+}
+
 #[derive(Clone)]
 pub struct UserService {
     users: Arc<dyn UserRepository>,
     notes: Arc<dyn NoteRepository>,
+    state: AppState,
     bcrypt_cost: u32,
 }
 
@@ -32,6 +41,7 @@ impl UserService {
         UserService {
             users: state.users.clone(),
             notes: state.notes.clone(),
+            state: state.clone(),
             bcrypt_cost: state.config.bcrypt_cost,
         }
     }
@@ -60,11 +70,30 @@ impl UserService {
         }
     }
 
+    /// Sign-in as the route sees it: throttled by e-mail and by address, and every wrong password
+    /// counts towards both. `429` once either is used up.
+    pub async fn sign_in(&self, email: &str, password: &str, ip: &str) -> ApiResult<User> {
+        let throttle = LoginThrottle::new(&self.state);
+        throttle.check(email, ip).await?;
+        match self.authenticate(email, password).await {
+            Err(err) if err.code == Some(auth_codes::BAD_CREDENTIALS) => {
+                throttle.record_failure(email, ip).await;
+                Err(err)
+            }
+            other => other,
+        }
+    }
+
     /// Login check. Wrong email/password and inactive users are `400`.
     pub async fn authenticate(&self, email: &str, password: &str) -> ApiResult<User> {
         let user = match self.users.get_by_email(email).await? {
             Some(user) => user,
-            None => return Err(bad_credentials()),
+            None => {
+                // The same work as for a known e-mail, so the time taken does not say whether it exists.
+                self.verify(password, security::dummy_hash(self.bcrypt_cost))
+                    .await?;
+                return Err(bad_credentials());
+            }
         };
         if !self.verify(password, &user.hashed_password).await? {
             return Err(bad_credentials());
@@ -95,8 +124,9 @@ impl UserService {
             email: input.email,
             is_active: input.is_active,
             is_superuser: input.is_superuser,
-            full_name: input.full_name,
+            full_name: person_name_of(input.full_name)?,
             hashed_password: hashed,
+            security_stamp: security::new_security_stamp(),
         };
         self.users.create(user).await
     }
@@ -110,7 +140,9 @@ impl UserService {
             }
         }
         if !current.is_superuser {
-            return Err(ApiError::forbidden("The user doesn't have enough privileges"));
+            return Err(ApiError::forbidden(
+                "The user doesn't have enough privileges",
+            ));
         }
         match found {
             Some(user) => Ok(user),
@@ -141,11 +173,16 @@ impl UserService {
         }
         if let Some(password) = &input.password {
             user.hashed_password = self.hash(password).await?;
+            // Every token issued before the change stops working.
+            user.security_stamp = security::new_security_stamp();
         }
         if let Some(full_name) = input.full_name {
-            user.full_name = full_name;
+            user.full_name = person_name_of(full_name)?;
         }
         if let Some(is_active) = input.is_active {
+            if user.is_active && !is_active {
+                user.security_stamp = security::new_security_stamp();
+            }
             user.is_active = is_active;
         }
         if let Some(is_superuser) = input.is_superuser {
@@ -182,6 +219,7 @@ impl UserService {
             is_superuser: true,
             full_name: None,
             hashed_password: hashed,
+            security_stamp: security::new_security_stamp(),
         };
         self.users.create(user).await?;
         tracing::info!("created first superuser {}", email);

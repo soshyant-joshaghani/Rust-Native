@@ -16,11 +16,18 @@ fn bcrypt_hashes_are_2b_and_verify() {
 
 #[test]
 fn jwt_roundtrip_and_rejections() {
-    let token = security::create_access_token("user-1", "secret", 5).unwrap();
-    assert_eq!(security::decode_access_token(&token, "secret").unwrap(), "user-1");
+    let token = security::create_access_token("user-1", "stamp-1", "secret", 5).unwrap();
+    let identity = security::decode_access_token(&token, "secret").unwrap();
+    assert_eq!(identity.subject, "user-1");
+    assert_eq!(identity.stamp, "stamp-1");
     assert!(security::decode_access_token(&token, "other-secret").is_err());
-    let expired = security::create_token_with_exp("user-1", "secret", Utc::now().timestamp() - 3600)
-        .unwrap();
+    let expired = security::create_token_with_exp(
+        "user-1",
+        "stamp-1",
+        "secret",
+        Utc::now().timestamp() - 3600,
+    )
+    .unwrap();
     assert!(security::decode_access_token(&expired, "secret").is_err());
 }
 
@@ -33,8 +40,9 @@ async fn login_success_returns_bearer_token() {
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.body["token_type"], "bearer");
     let token = reply.body["access_token"].as_str().unwrap();
-    let subject = security::decode_access_token(token, &app.settings.secret_key).unwrap();
-    assert_eq!(subject, user.id.to_string());
+    let identity = security::decode_access_token(token, &app.settings.secret_key).unwrap();
+    assert_eq!(identity.subject, user.id.to_string());
+    assert_eq!(identity.stamp, user.security_stamp);
 }
 
 #[tokio::test]
@@ -57,7 +65,8 @@ async fn login_unknown_email_is_400() {
 #[tokio::test]
 async fn login_inactive_user_is_400() {
     let app = TestApp::new();
-    app.add_user("sleepy@example.com", PASSWORD, false, false).await;
+    app.add_user("sleepy@example.com", PASSWORD, false, false)
+        .await;
     let reply = app.login("sleepy@example.com", PASSWORD).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.detail(), "Inactive user");
@@ -117,6 +126,7 @@ async fn expired_token_is_401() {
     let user = app.add_regular("alice@example.com").await;
     let expired = security::create_token_with_exp(
         &user.id.to_string(),
+        &user.security_stamp,
         &app.settings.secret_key,
         Utc::now().timestamp() - 3600,
     )
@@ -130,7 +140,8 @@ async fn expired_token_is_401() {
 async fn token_for_unknown_user_is_401() {
     let app = TestApp::new();
     let ghost = uuid::Uuid::new_v4().to_string();
-    let token = security::create_access_token(&ghost, &app.settings.secret_key, 5).unwrap();
+    let token =
+        security::create_access_token(&ghost, "any-stamp", &app.settings.secret_key, 5).unwrap();
     let reply = app.get("/api/v1/base/login/me", Some(&token)).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     assert_eq!(reply.detail(), "Could not validate credentials");
@@ -140,7 +151,13 @@ async fn token_for_unknown_user_is_401() {
 async fn token_signed_with_other_secret_is_401() {
     let app = TestApp::new();
     let user = app.add_regular("alice@example.com").await;
-    let token = security::create_access_token(&user.id.to_string(), "another-secret", 5).unwrap();
+    let token = security::create_access_token(
+        &user.id.to_string(),
+        &user.security_stamp,
+        "another-secret",
+        5,
+    )
+    .unwrap();
     let reply = app.get("/api/v1/base/login/me", Some(&token)).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }

@@ -27,7 +27,12 @@ async fn private_create_user_in_local() {
     assert_eq!(reply.body["email"], "dev@example.com");
     assert_eq!(reply.body["is_superuser"], false);
     assert_eq!(reply.body["full_name"], "Dev");
-    assert!(app.users.get_by_email("dev@example.com").await.unwrap().is_some());
+    assert!(app
+        .users
+        .get_by_email("dev@example.com")
+        .await
+        .unwrap()
+        .is_some());
 
     let duplicate = app
         .post(
@@ -52,7 +57,9 @@ async fn private_create_user_in_local() {
 #[tokio::test]
 async fn private_job_ping_enqueues() {
     let app = TestApp::new();
-    let reply = app.post("/api/v1/private/jobs/ping?message=hello", None, json!({})).await;
+    let reply = app
+        .post("/api/v1/private/jobs/ping?message=hello", None, json!({}))
+        .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.body["message"], "hello");
     let job_id = reply.body["job_id"].as_str().unwrap().to_string();
@@ -63,7 +70,9 @@ async fn private_job_ping_enqueues() {
     assert_eq!(jobs[0].task, "ping");
     assert_eq!(jobs[0].args["message"], "hello");
 
-    let default_message = app.send("POST", "/api/v1/private/jobs/ping", None, None).await;
+    let default_message = app
+        .send("POST", "/api/v1/private/jobs/ping", None, None)
+        .await;
     assert_eq!(default_message.status, StatusCode::OK);
     assert_eq!(default_message.body["message"], "ping");
 }
@@ -72,7 +81,9 @@ async fn private_job_ping_enqueues() {
 async fn private_job_ping_is_503_when_redis_is_down() {
     let app = TestApp::new();
     app.jobs.fail_with("connection refused");
-    let reply = app.send("POST", "/api/v1/private/jobs/ping", None, None).await;
+    let reply = app
+        .send("POST", "/api/v1/private/jobs/ping", None, None)
+        .await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.detail(), "Redis unavailable: connection refused");
 }
@@ -95,7 +106,9 @@ async fn private_routes_do_not_exist_outside_local() {
             )
             .await;
         assert_eq!(users.status, StatusCode::NOT_FOUND);
-        let jobs = app.send("POST", "/api/v1/private/jobs/ping", None, None).await;
+        let jobs = app
+            .send("POST", "/api/v1/private/jobs/ping", None, None)
+            .await;
         assert_eq!(jobs.status, StatusCode::NOT_FOUND);
         assert!(app.jobs.jobs().is_empty());
 

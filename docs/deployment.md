@@ -20,7 +20,9 @@ Remote commands use `__ctrl__/servers.json` and the example files under `__ctrl_
 
 ## What is public
 
-Ports 80 and 443, nothing else. There is no Traefik dashboard, and `/docs`, `/sdoc` and the OpenAPI document answer 404 unless `EXPOSE_API_DOCS=true`.
+Ports 80 and 443, nothing else.
+
+**Client address.** The API trusts `X-Forwarded-For` only from the right and only `TRUSTED_PROXY_HOPS` entries deep (default `1` in `compose.yml`: Traefik). Set `2` when a CDN sits in front of Traefik. Too high lets a caller choose their own address and so dodge the per-address sign-in limit; too low makes every caller look like the proxy. Test it: sign in with a wrong password from two machines and check the log lines carry two addresses. There is no Traefik dashboard, and `/docs`, `/sdoc` and the OpenAPI document answer 404 unless `EXPOSE_API_DOCS=true`.
 
 ## Database console
 

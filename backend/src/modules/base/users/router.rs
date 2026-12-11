@@ -4,9 +4,12 @@ use axum::Json;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::core::api::{delete, get, patch, post, Body, CurrentUser, Query, Superuser};
+use crate::core::api::{
+    delete, get, patch_with_errors, post_with_errors, Body, CurrentUser, ErrorDoc, Query, Superuser,
+};
 use crate::core::error::{parse_uuid, ApiResult};
 use crate::core::state::AppState;
+use crate::modules::base::users::codes;
 use crate::modules::base::users::schemas::{
     Message, UserCreate, UserPublic, UserUpdate, UsersPublic,
 };
@@ -24,13 +27,28 @@ struct UserId {
     id: String,
 }
 
+const CREATE_ERRORS: &[ErrorDoc] = &[ErrorDoc::new(
+    400,
+    codes::EMAIL_TAKEN,
+    "a user with this e-mail already exists",
+)];
+
+const UPDATE_ERRORS: &[ErrorDoc] = &[ErrorDoc::new(
+    409,
+    codes::EMAIL_TAKEN,
+    "another user already has this e-mail",
+)];
+
 pub fn router() -> ApiRouter<AppState> {
     ApiRouter::new()
-        .api_route("/users/admin", get(read_users).merge(post(create_user)))
+        .api_route(
+            "/users/admin",
+            get(read_users).merge(post_with_errors(create_user, CREATE_ERRORS)),
+        )
         .api_route(
             "/users/{id}/admin",
             get(read_user_by_id)
-                .merge(patch(update_user))
+                .merge(patch_with_errors(update_user, UPDATE_ERRORS))
                 .merge(delete(delete_user)),
         )
 }

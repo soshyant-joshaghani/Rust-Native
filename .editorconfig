@@ -1,0 +1,30 @@
+# One set of whitespace rules for every editor. `rustfmt.toml` is the authority for Rust layout.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+[*.rs]
+indent_size = 4
+
+[*.py]
+indent_size = 4
+
+[*.sql]
+indent_size = 4
+
+# The frontend files use tabs (Prettier-style defaults of the shadcn-svelte output).
+[frontend/src/**.{ts,svelte,js,css}]
+indent_style = tab
+
+[*.md]
+trim_trailing_whitespace = false
+
+# Windows launchers keep their line endings (.gitattributes).
+[*.bat]
+end_of_line = crlf

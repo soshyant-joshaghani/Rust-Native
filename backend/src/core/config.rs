@@ -39,7 +39,23 @@ pub struct Settings {
     pub postgres_max_pool_size: u32,
     /// Seconds before PostgreSQL cancels a statement. `0` means never.
     pub postgres_command_timeout: u64,
+    /// How many reverse proxies sit in front of the API and append to `X-Forwarded-For`. `0` (the
+    /// default) ignores the header and uses the socket address. See `core::client_ip`.
+    pub trusted_proxy_hops: u32,
+    /// Wrong passwords one e-mail may try inside the window before sign-in answers `429`.
+    pub login_max_failures_per_identity: u32,
+    /// Wrong passwords one client address may try inside the window.
+    pub login_max_failures_per_ip: u32,
+    pub login_failure_window_secs: u64,
+    /// Disposable environments only: the name of the database that may be wiped and rebuilt when an
+    /// applied migration file changed. Must equal `POSTGRES_DB`. See `core::db`.
+    pub db_reset_on_migration_change: Option<String>,
 }
+
+/// bcrypt costs below this are too cheap to protect a stolen hash. Only the tests may go lower, see
+/// [`Settings::for_tests`].
+pub const BCRYPT_MIN_COST: u32 = 10;
+pub const BCRYPT_MAX_COST: u32 = 16;
 
 /// Secrets that ship in this repository, so everyone who has read it knows them.
 const PLACEHOLDER_SECRETS: [&str; 3] = [
@@ -90,6 +106,10 @@ fn percent_encode(input: &str) -> String {
 impl Settings {
     /// Build settings from a flat key/value map. Empty values count as unset.
     pub fn from_map(map: &HashMap<String, String>) -> Result<Settings, ConfigError> {
+        Settings::build(map, BCRYPT_MIN_COST)
+    }
+
+    fn build(map: &HashMap<String, String>, min_bcrypt_cost: u32) -> Result<Settings, ConfigError> {
         let get = |key: &str| -> Option<String> { map.get(key).cloned().filter(|v| !v.is_empty()) };
         let text = |key: &str, default: &str| -> String {
             get(key).unwrap_or_else(|| default.to_string())
@@ -126,10 +146,22 @@ impl Settings {
             first_superuser_password: text("FIRST_SUPERUSER_PASSWORD", "changethis"),
             app_host: text("APP_HOST", "0.0.0.0"),
             app_port: num(get("APP_PORT"), "APP_PORT", 8000)?,
-            bcrypt_cost: num(get("BCRYPT_COST"), "BCRYPT_COST", 12)?,
+            bcrypt_cost: {
+                let cost = num(get("BCRYPT_COST"), "BCRYPT_COST", 12)?;
+                if !(min_bcrypt_cost..=BCRYPT_MAX_COST).contains(&cost) {
+                    return Err(ConfigError::Invalid(
+                        "BCRYPT_COST".to_string(),
+                        format!("{cost} (allowed: {min_bcrypt_cost} to {BCRYPT_MAX_COST})"),
+                    ));
+                }
+                cost
+            },
             migrations_dir: get("MIGRATIONS_DIR"),
             expose_api_docs: matches!(
-                text("EXPOSE_API_DOCS", "").trim().to_ascii_lowercase().as_str(),
+                text("EXPOSE_API_DOCS", "")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
                 "1" | "true" | "yes"
             ),
             postgres_max_pool_size: num(
@@ -142,6 +174,23 @@ impl Settings {
                 "POSTGRES_COMMAND_TIMEOUT",
                 60,
             )?,
+            trusted_proxy_hops: num(get("TRUSTED_PROXY_HOPS"), "TRUSTED_PROXY_HOPS", 0)?,
+            login_max_failures_per_identity: num(
+                get("LOGIN_MAX_FAILURES_PER_IDENTITY"),
+                "LOGIN_MAX_FAILURES_PER_IDENTITY",
+                5,
+            )?,
+            login_max_failures_per_ip: num(
+                get("LOGIN_MAX_FAILURES_PER_IP"),
+                "LOGIN_MAX_FAILURES_PER_IP",
+                20,
+            )?,
+            login_failure_window_secs: num(
+                get("LOGIN_FAILURE_WINDOW_SECONDS"),
+                "LOGIN_FAILURE_WINDOW_SECONDS",
+                900,
+            )?,
+            db_reset_on_migration_change: get("DB_RESET_ON_MIGRATION_CHANGE"),
         })
     }
 
@@ -150,18 +199,25 @@ impl Settings {
         Settings::from_map(&load_env())
     }
 
-    /// Settings for tests: local environment, cheap bcrypt.
+    /// Settings for tests: local environment, cheap bcrypt. It exists only in the crate's own unit
+    /// tests and behind the `test-support` feature (which the integration tests switch on through
+    /// the dev-dependency in `Cargo.toml`), so no environment variable and no release build can
+    /// lower the bcrypt cost.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests() -> Settings {
         let mut map = HashMap::new();
         map.insert("ENVIRONMENT".to_string(), "local".to_string());
         map.insert("SECRET_KEY".to_string(), "test-secret-key".to_string());
-        map.insert("FIRST_SUPERUSER".to_string(), "admin@example.com".to_string());
+        map.insert(
+            "FIRST_SUPERUSER".to_string(),
+            "admin@example.com".to_string(),
+        );
         map.insert(
             "FIRST_SUPERUSER_PASSWORD".to_string(),
             "adminpass123".to_string(),
         );
         map.insert("BCRYPT_COST".to_string(), "4".to_string());
-        Settings::from_map(&map).expect("test settings are valid")
+        Settings::build(&map, 4).expect("test settings are valid")
     }
 
     pub fn is_local(&self) -> bool {

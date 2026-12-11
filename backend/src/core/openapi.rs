@@ -66,7 +66,44 @@ pub fn finish(api: ApiRouter<AppState>, settings: &Settings) -> (Router<AppState
     }
     let mut doc = serde_json::to_value(&doc).expect("the OpenAPI document is plain JSON");
     wrap_success_schemas(&mut doc);
+    mark_raw_responses(&mut doc);
+    publish_codes(&mut doc);
     (router, Arc::new(doc))
+}
+
+/// Operations that answer outside the envelope say so, for the generated endpoint index.
+fn mark_raw_responses(doc: &mut Value) {
+    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for path in BARE_PATHS {
+        let Some(item) = paths.get_mut(path).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for operation in item.values_mut().filter_map(Value::as_object_mut) {
+            operation.insert("x-raw-response".to_string(), Value::Bool(true));
+        }
+    }
+}
+
+/// The whole catalogue of `code` values: `x-shared-response-codes` come from the status alone,
+/// `x-response-codes` is those plus every module's business code.
+fn publish_codes(doc: &mut Value) {
+    let shared = crate::core::response::status_codes();
+    let mut all: Vec<&str> = shared.clone();
+    all.extend(crate::modules::business_codes());
+    all.sort_unstable();
+    all.dedup();
+    // The failure envelope's `code` is a closed set, so a generated client can switch on it.
+    if let Some(code) = doc.pointer_mut("/components/schemas/ErrorEnvelope/properties/code") {
+        if let Some(code) = code.as_object_mut() {
+            code.insert("enum".to_string(), json!(all));
+        }
+    }
+    if let Some(root) = doc.as_object_mut() {
+        root.insert("x-response-codes".to_string(), json!(all));
+        root.insert("x-shared-response-codes".to_string(), json!(shared));
+    }
 }
 
 /// Handlers document their DTOs; the wire carries each inside the envelope. Saying so here, once,
@@ -81,7 +118,10 @@ fn wrap_success_schemas(doc: &mut Value) {
         .filter_map(|(_, item)| item.as_object_mut())
         .flat_map(|item| item.values_mut());
     for operation in operations {
-        let Some(responses) = operation.get_mut("responses").and_then(Value::as_object_mut) else {
+        let Some(responses) = operation
+            .get_mut("responses")
+            .and_then(Value::as_object_mut)
+        else {
             continue;
         };
         for (status, response) in responses.iter_mut() {
